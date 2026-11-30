@@ -55,11 +55,14 @@ end
         for domain in (selected,skeleton,boundary,second_side)
             expr = GT.dofs_expr(V,domain,:V,:mesh,:face,:side)
             @test !occursin("dofs_accessor",string(expr))
-            needs_incidence = GT.num_dims(domain) < GT.num_dims(V)
-            @test occursin("face_incidence_data",string(expr)) == needs_incidence
-            if needs_incidence
-                incidence = GT.face_incidence_data(mesh,GT.num_dims(domain),GT.num_dims(V))
-                @test GT.face_cells(incidence) === GT.face_incidence(GT.topology(mesh),GT.num_dims(domain),GT.num_dims(V))
+            needs_side_data = GT.num_dims(domain) < GT.num_dims(V)
+            @test occursin("mesh_face_side_data",string(expr)) == needs_side_data
+            if needs_side_data
+                # The side cells are the topology's face-to-cell incidence, per side.
+                d,D = GT.num_dims(domain),GT.num_dims(V)
+                cells = GT.face_side_cells(GT.mesh_face_side_data(mesh,Val(d),Val(D)))
+                incidence = GT.face_incidence(GT.topology(mesh),d,D)
+                @test all(face -> cells[1:length(incidence[face]),face] == incidence[face],eachindex(incidence))
             end
             kernel = GT.evaluate(:((V,mesh) -> ((face,side) -> $expr)),(V,mesh))
             Q = GT.quadrature(domain,4)
@@ -254,8 +257,10 @@ end
     @test GT.prototype(assembly.alloc) === cache.alloc
     @test !any(value -> value === cache.alloc,data)
     expr = GT.expression(assembly.term)
-    constructors = Dict(:mesh_integration_data => Expr[], :space_integration_data => Expr[],
-        :DOFData => Expr[], :domain_integration_data => Expr[], :face_incidence_data => Expr[])
+    constructors = Dict(:mesh_coordinate_data => Expr[], :mesh_face_node_data => Expr[],
+        :reference_geometry_data => Expr[], :mesh_integration_data => Expr[],
+        :space_integration_data => Expr[], :DOFData => Expr[], :domain_integration_data => Expr[],
+        :mesh_face_side_data => Expr[])
     callables = GT.JacobianSumCallable[]
     function collect_constructors(node)
         node isa Expr || return
@@ -270,18 +275,26 @@ end
     @test count(value -> value === V,data) == 1
     @test count(value -> value === Q,data) == 1
     @test GT.expression(assembly.space_trial) == GT.expression(assembly.space_test)
-    @test length(unique(constructors[:mesh_integration_data])) == 1
+    # Minimal bundles, each requested once; the combined bundle is not used.
+    @test length(unique(constructors[:mesh_coordinate_data])) == 1
+    @test length(unique(constructors[:mesh_face_node_data])) == 1
+    @test length(unique(constructors[:reference_geometry_data])) == 1
+    @test isempty(constructors[:mesh_integration_data])
     @test length(unique(constructors[:domain_integration_data])) == 1
-    @test isempty(constructors[:face_incidence_data])
+    @test isempty(constructors[:mesh_face_side_data])
     @test length(unique(constructors[:space_integration_data])) == 1
     @test length(unique(callables)) == 1
     @test only(unique(callables)) === GT.JacobianSumCallable{3,3,0.0,8,false}()
     space_arg = only(arg for (arg,value) in zip(captured.args,data) if value === V)
     quadrature_arg = only(arg for (arg,value) in zip(captured.args,data) if value === Q)
-    mesh_data_expr = first(constructors[:mesh_integration_data])
+    mesh_expr = :(GT.mesh(GT.domain($quadrature_arg)))
+    coordinate_data_expr = first(constructors[:mesh_coordinate_data])
+    face_node_data_expr = first(constructors[:mesh_face_node_data])
+    geometry_data_expr = first(constructors[:reference_geometry_data])
     space_data_expr = first(constructors[:space_integration_data])
-    @test mesh_data_expr.args[2] == :(GT.mesh(GT.domain($quadrature_arg)))
-    @test mesh_data_expr.args[3] == quadrature_arg
+    @test coordinate_data_expr.args[2:end] == [mesh_expr]
+    @test face_node_data_expr.args[2:end] == [mesh_expr,Val(3)]
+    @test geometry_data_expr.args[2:end] == [mesh_expr,quadrature_arg]
     @test space_data_expr.args[3:4] == [space_arg,quadrature_arg]
 
     empty!(callables)
@@ -292,7 +305,7 @@ end
     @test !occursin("num_points_accessor",string(assembly_expr))
     @test !occursin("max_num_reference_dofs",string(assembly_expr))
     @test !occursin("dofs_accessor",string(assembly_expr))
-    @test !occursin("face_incidence_data",string(assembly_expr))
+    @test !occursin("mesh_face_side_data",string(assembly_expr))
     @test !occursin("eltype(alloc)",string(assembly_expr))
     @test length(unique(constructors[:DOFData])) == 1
 
@@ -417,6 +430,83 @@ end
             @test Matrix(A) ≈ expected rtol=tolerance atol=tolerance
         end
     end
+end
+
+@testset "Merged measures and fused initialization" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(4,3);simplexify=false)
+    omega = GT.interior(mesh)
+    GT.group_faces(mesh,2)["fused empty"] = Int32[]
+    empty_domain = GT.interior(mesh;group_names=["fused empty"])
+    measure4,measure2,empty_measure = GT.measure(omega,4),GT.measure(omega,2),GT.measure(empty_domain,2)
+    V = GT.lagrange_space(omega,2)
+    gradient = ForwardDiff.gradient
+    stiffness = (u,v) -> GT.∫(x->gradient(u,x)⋅gradient(v,x),measure4)
+    mass = (u,v) -> GT.∫(x->u(x)*v(x),measure4)
+    lumped = (u,v) -> GT.∫(x->u(x)*v(x),measure2)
+    A_stiffness = GT.assemble_matrix(stiffness,Float64,V,V)
+    A_mass = GT.assemble_matrix(mass,Float64,V,V)
+    A_lumped = GT.assemble_matrix(lumped,Float64,V,V)
+
+    # Integrals over the same measure are one contribution and one kernel.
+    merged = (u,v) -> stiffness(u,v) - 3*mass(u,v)
+    integral = merged(GT.form_argument_quantity(V,2),GT.form_argument_quantity(V,1))
+    @test length(GT.contributions(integral)) == 1
+    @test GT.assemble_matrix(merged,Float64,V,V) ≈ A_stiffness - 3A_mass rtol=1e-13
+    @test sum(GT.∫(x->1.0,measure4) + GT.∫(x->2.0,measure4)) ≈ 3
+    @test length(GT.contributions(GT.∫(x->1.0,measure4) + GT.∫(x->1.0,measure2))) == 2
+
+    # Different measures, including an empty domain, give one kernel each and
+    # share one fused initialization.
+    form = (u,v) -> stiffness(u,v) + lumped(u,v) + GT.∫(x->u(x)*v(x),empty_measure)
+    expected = A_stiffness + A_lumped
+    for execution in (GT.SerialExecution(),GT.CPUThreadedExecution(workers=3))
+        A,cache = GT.assemble_matrix(form,Float64,V,V;reuse=Val(true),execution)
+        @test length(cache.loops) == 3
+        @test A ≈ expected rtol=1e-13
+        GT.update_matrix!(A,cache)
+        @test A ≈ expected rtol=1e-13
+    end
+    f = GT.analytical_field(x->1+x[1],omega)
+    load = v -> GT.∫(x->v(x),measure4) + GT.∫(x->f(x)*v(x),measure2) + GT.∫(x->v(x),empty_measure)
+    b = GT.assemble_vector(load,Float64,V)
+    @test b ≈ GT.assemble_vector(v->GT.∫(x->v(x),measure4),Float64,V) +
+        GT.assemble_vector(v->GT.∫(x->f(x)*v(x),measure2),Float64,V) rtol=1e-13
+
+    # One copy of each integration array for all kernels of the form.
+    A,cache = GT.assemble_matrix(form,Float64,V,V;reuse=Val(true))
+    integral = form(GT.form_argument_quantity(V,2),GT.form_argument_quantity(V,1))
+    contributions = GT.contributions(integral)
+    terms = map(eachindex(contributions)) do i
+        allocation = GT.matrix_assembly_contribution_allocation(cache.alloc,i)
+        GT.optimize(GT.write_assemble_matrix(contributions[i],V,V;allocation))
+    end
+    fused,values,active = GT.fused_assembly_expression(terms,map(GT.domain,contributions),())
+    @test active == [1,2]
+    counts = Dict{Symbol,Int}()
+    function count_calls(node)
+        node isa Expr || return
+        if node.head === :call && node.args[1] isa Symbol
+            counts[node.args[1]] = get(counts,node.args[1],0)+1
+        end
+        foreach(count_calls,node.args)
+    end
+    count_calls(fused)
+    @test counts[:mesh_coordinate_data] == 1
+    @test counts[:mesh_face_node_data] == 1
+    @test counts[:domain_integration_data] == 1
+    @test counts[:reference_geometry_data] == 2 # one per quadrature rule
+    @test count(value -> value === mesh,values) == 1 # folded navigation
+    @test length(GT.evaluate(fused,values)) == 2
+
+    # Serial re-assembly with several (differently typed) kernels does not allocate.
+    update_bytes(update!,output,cache) = @allocated update!(output,cache;parameters=())
+    b,vector_cache = GT.assemble_vector(load,Float64,V;reuse=Val(true))
+    for _ in 1:2
+        update_bytes(GT.update_matrix!,A,cache)
+        update_bytes(GT.update_vector!,b,vector_cache)
+    end
+    @test update_bytes(GT.update_matrix!,A,cache) == 0
+    @test update_bytes(GT.update_vector!,b,vector_cache) == 0
 end
 
 end

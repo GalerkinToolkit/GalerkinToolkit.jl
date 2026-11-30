@@ -94,10 +94,36 @@ function contribution(i::Integral,domain::AbstractDomain)
 end
 
 function Base.:+(int1::Integral,int2::Integral)
-    # TODO merge contributions on the same domain?
     contribs = (GT.contributions(int1)...,GT.contributions(int2)...)
-    Integral(contribs)
+    Integral(merge_contributions(contribs))
 end
+
+# Integrals over the same quadrature (measure) share one contribution, so they
+# are assembled by one kernel in one pass over the domain. Contributions on the
+# same domain with different quadratures remain separate.
+function merge_contributions(contribs::Tuple)
+    merged = ()
+    for contribution in contribs
+        i = findfirst(other -> GT.quadrature(other) === GT.quadrature(contribution),merged)
+        merged = if i === nothing
+            (merged...,contribution)
+        else
+            Base.setindex(merged,merge_contribution(merged[i],contribution),i)
+        end
+    end
+    merged
+end
+
+function merge_contribution(a::DomainContribution,b::DomainContribution)
+    scaled(coefficient,f,x) = as_quantity(isone(coefficient) ? f(x) : coefficient*f(x))
+    fa,ca = a.integrand,a.coefficient
+    fb,cb = b.integrand,b.coefficient
+    integrand = x -> scaled(ca,fa,x) + scaled(cb,fb,x)
+    DomainContribution(integrand,a.quadrature,1)
+end
+
+as_quantity(v::AbstractQuantity) = v
+as_quantity(v) = uniform_quantity(v)
 
 function Base.:*(v::Number,int::Integral)
     contribs = map(GT.contributions(int)) do contribution
@@ -183,8 +209,10 @@ in the assembly cache. Each GPU thread constructs its own scratch space.
 
 The variational form is compiled automatically for the GPU. Geometry and reference
 tabulations are prepared on the host and uploaded once during assembly setup.
-`opt_level` selects the GPUCompiler optimization level (0–3) before PTX generation.
+`opt_level` selects the GPUCompiler optimization level (0-3) before PTX generation.
 CUDA assembly requires a CUDA.jl toolchain whose GPUCompiler supports this option.
+`fastmath=true` compiles the kernels with CUDA.jl fast math, except that the square
+roots of face measures and unit normals stay correctly rounded.
 """
 struct CUDAExecution <: AbstractAssemblyExecution
     threads::Int
@@ -580,10 +608,11 @@ function assemble_vector(f,::Type{T},space;
     else
         nothing
     end
-    loops = map(contributions) do contribution
-        params_loop = generate_assemble_vector(execution,contribution,space;
-            parameters,optimize_options,allocation=alloc)
-        runner = assembly_runner(execution,params_loop,alloc,num_faces(GT.domain(contribution)))
+    # One kernel per contribution, sharing a single fused initialization.
+    prepares = generate_assemble_vectors(execution,contributions,space,map(_->alloc,contributions);
+        parameters,optimize_options)
+    loops = map(prepares,contributions) do prepare,contribution
+        runner = assembly_runner(execution,prepare,alloc,num_faces(GT.domain(contribution)))
         run_assembly!(runner,parameters)
         runner
     end
@@ -599,11 +628,22 @@ end
 function update_vector!(b,cache;parameters=())
     (;loops,alloc,vector_cache) = cache
     reset!(alloc)
+    run_assembly_loops!(loops,parameters)
+    compress!(alloc,b,vector_cache)
+    b
+end
+
+# Runners of different kernels have different types: recurse over the tuple so
+# each call is statically dispatched (a `for` loop over it boxes the runner).
+run_assembly_loops!(::Tuple{},parameters) = nothing
+function run_assembly_loops!(loops::Tuple,parameters)
+    run_assembly!(first(loops),parameters)
+    run_assembly_loops!(Base.tail(loops),parameters)
+end
+function run_assembly_loops!(loops,parameters)
     for runner in loops
         run_assembly!(runner,parameters)
     end
-    compress!(alloc,b,vector_cache)
-    b
 end
 
 # 1-forms (dual)
@@ -679,12 +719,15 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     if threaded && !is_element_csc_allocation(alloc.allocation)
         throw(ArgumentError("threaded matrix assembly requires element_csc_assembly()"))
     end
-    loops = map(contributions,ntuple(identity,length(contributions))) do contribution,domain_id
-        domain_alloc = matrix_assembly_contribution_allocation(alloc,domain_id)
-        prototype = alloc === host_alloc ? domain_alloc : matrix_assembly_contribution_allocation(host_alloc,domain_id)
-        params_loop = generate_assemble_matrix(execution,contribution,trial_space,test_space,
-            prototype;parameters,optimize_options)
-        runner = assembly_runner(execution,params_loop,domain_alloc,num_faces(GT.domain(contribution)))
+    domain_ids = ntuple(identity,length(contributions))
+    domain_allocs = map(domain_id -> matrix_assembly_contribution_allocation(alloc,domain_id),domain_ids)
+    prototypes = alloc === host_alloc ? domain_allocs :
+        map(domain_id -> matrix_assembly_contribution_allocation(host_alloc,domain_id),domain_ids)
+    # One kernel per contribution, sharing a single fused initialization.
+    prepares = generate_assemble_matrices(execution,contributions,trial_space,test_space,prototypes;
+        parameters,optimize_options)
+    loops = map(prepares,domain_allocs,contributions) do prepare,domain_alloc,contribution
+        runner = assembly_runner(execution,prepare,domain_alloc,num_faces(GT.domain(contribution)))
         run_assembly!(runner,parameters)
         runner
     end
@@ -703,9 +746,7 @@ function update_matrix!(A,cache;parameters=())
     (;loops,alloc,matrix_cache,execution) = cache
     validate_matrix_update(execution,parameters,cache)
     reset!(alloc)
-    for runner in loops
-        run_assembly!(runner,parameters)
-    end
+    run_assembly_loops!(loops,parameters)
     compress!(alloc,A,matrix_cache)
     finish_matrix_assembly!(execution)
     A

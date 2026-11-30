@@ -25,6 +25,7 @@ using Test
     @testset "Element CSC assembly" begin include("element_csc_assembly_tests.jl") end
     @testset "Atomic assembly" begin include("atomic_assembly_tests.jl") end
     @testset "Threaded assembly" begin include("threaded_assembly_tests.jl") end
+    @testset "DG assembly" begin include("dg_assembly_tests.jl") end
     @testset "Passes" begin include("passes_tests.jl") end
     # TODO: Re-enable the weak boundary Poisson regressions with trace tabulation.
     # @testset "Issue 224" begin include("issue_224.jl") end

@@ -164,4 +164,81 @@ end
     end
 end
 
+@testset "Fused CUDA initialization uploads shared data once" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,2)
+    measure4,measure2 = GT.measure(omega,4),GT.measure(omega,2)
+    a = (u,v)->GT.∫(x->dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x)),measure4)+
+        GT.∫(x->u(x)*v(x),measure2)
+    expected = GT.assemble_matrix(a,Float64,V,V)
+    A,cache = GT.assemble_matrix(a,Float64,V,V;execution=GT.CUDAExecution(),reuse=Val(true))
+    @test length(cache.loops) == 2
+    @test SparseMatrixCSC(A) ≈ expected rtol=2e-11 atol=1e-12
+    device_arrays(T) = [x for loop in cache.loops for x in loop.data if x isa T]
+    coordinates = device_arrays(CuVector{SVector{3,Float64}})
+    nodes = device_arrays(CuVector{SVector{8,Int32}})
+    @test length(coordinates) == 2 && coordinates[1] === coordinates[2]
+    @test length(nodes) == 2 && nodes[1] === nodes[2]
+    GT.update_matrix!(A,cache;parameters=())
+    @test SparseMatrixCSC(A) ≈ expected rtol=2e-11 atol=1e-12
+end
+
+function ieee_sqrt_kernel!(y,x)
+    i = (blockIdx().x-1)*blockDim().x + threadIdx().x
+    if i <= length(x)
+        @inbounds y[i] = GT.ieee_sqrt(x[i])
+    end
+    nothing
+end
+
+@testset "Correctly rounded geometric square root under CUDA fast math" begin
+    for T in (Float64,Float32)
+        x = T.(exp.(range(-40.0,40.0;length=4099)))
+        y = CUDA.zeros(T,length(x))
+        @cuda fastmath=true threads=256 blocks=cld(length(x),256) ieee_sqrt_kernel!(y,CuArray(x))
+        @test Array(y) == sqrt.(x)
+    end
+end
+
+@testset "Generated CUDA DG boundary and skeleton assembly" begin
+    ∇ = ForwardDiff.gradient
+    for k in (1,2)
+        mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+        mesh = GT.replace_node_coordinates(mesh,map(x->x+0.05*sin(π*x[1])*sin(π*x[2])*ones(typeof(x)),
+            GT.node_coordinates(mesh)))
+        D = GT.num_dims(mesh)
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        GT.group_interior_faces!(mesh;group_name="__INTERIOR_FACES__")
+        Λ = GT.skeleton(mesh;group_names=["__INTERIOR_FACES__"])
+        dΩ,dΓ,dΛ = GT.measure(Ω,2k),GT.measure(Γ,2k),GT.measure(Λ,2k)
+        n_Γ,n_Λ = GT.unit_normal(mesh,D-1),GT.unit_normal(mesh,D-1)
+        h_Γ,h_Λ = GT.face_diameter_field(Γ),GT.face_diameter_field(Λ)
+        γ = 4.0*k*(k+1)
+        V = GT.lagrange_space(Ω,k;continuous=Val(false))
+        mean(f,u,x) = 0.5*(f(u[1],x)+f(u[2],x))
+        jump(u,n,x) = u[2](x)*n[2](x) + u[1](x)*n[1](x)
+        a = (u,v) -> GT.∫(x->∇(u,x)⋅∇(v,x),dΩ) +
+            GT.∫(x -> (γ/h_Γ(x))*v(x)*u(x)-v(x)*n_Γ(x)⋅∇(u,x)-n_Γ(x)⋅∇(v,x)*u(x),dΓ) +
+            GT.∫(x -> (γ/h_Λ(x))*jump(v,n_Λ,x)⋅jump(u,n_Λ,x)-jump(v,n_Λ,x)⋅mean(∇,u,x)-mean(∇,v,x)⋅jump(u,n_Λ,x),dΛ)
+        expected = GT.assemble_matrix(a,Float64,V,V)
+        # With and without fast math the device kernels reproduce the CPU result:
+        # the square roots of face measures and normals stay correctly rounded
+        # (approximated, they differ by about 5e-7 relative on these curved faces).
+        A,cache = GT.assemble_matrix(a,Float64,V,V;execution=GT.CUDAExecution(fastmath=false),reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
+        A,cache = GT.assemble_matrix(a,Float64,V,V;execution=GT.CUDAExecution(),reuse=Val(true))
+        @test length(cache.loops) == 3
+        @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
+        GT.update_matrix!(A,cache;parameters=())
+        @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
+        # The node coordinates are uploaded once for all three kernels.
+        nnodes = length(GT.node_coordinates(mesh))
+        coordinates = [x for loop in cache.loops for x in loop.data
+            if x isa CuVector{SVector{3,Float64}} && length(x) == nnodes]
+        @test length(coordinates) == 3
+        @test length(unique(objectid,coordinates)) == 1
+    end
+end
+
 end # module

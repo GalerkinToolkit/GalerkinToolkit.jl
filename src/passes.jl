@@ -564,6 +564,9 @@ ast_is_direct_source_load(node,sources) =
     ast_is_partial_index(node) && first(ast_children(node)) in sources
 
 # Apply after flattening. tabulated_buffers can record fill indices for array CSE.
+# TODO: Tables that do not depend on the element (only on reference data, captured
+# values and parameters) should be built in the initialization; see the TODO above
+# ast_initialization_code_motion.
 function ast_tabulate(ast, var_count = 0, loop_var_maxlength = Dict();
         tabulated_buffers=nothing)
     var_dependencies = Dict() # bitset
@@ -2580,6 +2583,15 @@ function ast_element_range_assembly(ast,element)
         ast_replace_children(parameters,parameter_args,ranged))
 end
 
+# TODO: Place element-independent tabulated tables into the initialization. ast_tabulate
+# builds tables such as the mass integrand c*φ_i(x_q)*φ_j(x_q) in a [dof, dof, point]
+# buffer, filled by a loop before the element loop. This pass moves only straight-line
+# definitions, so the fill loop stays in the kernel: the CPU rebuilds the table at every
+# re-assembly, and on CUDA every thread builds its own copy in local memory (160 KB per
+# thread at Q2; at Q3, 2 MB exceeds the stack limit and the launch fails). Fill loops that
+# read only captured data (or parameters) should move to the setup (or refresh) scope, so
+# the table is built once and every kernel/thread reads one shared read-only array
+# (uploaded once on CUDA like the reference tables; too large for constant memory).
 """
     ast_initialization_code_motion(ast)
 
@@ -2987,5 +2999,148 @@ function ast_assembly_workspaces(captured,parameters,kernel,setup,refresh,execut
     ast_replace_children(captured,first(ast_children(captured)),captured_body)
 end
 
+
+"""
+    ast_fuse_initializations(pieces, captured_values) -> (expr, values)
+
+Fuse the captured-data initialization of several lowered assembly kernels.
+Each piece is a lambda `(captured_args...) -> begin setup...; final end`,
+produced by `ast_initialization_code_motion` from a kernel without a leading
+guard (`fused_assembly_expression` excludes empty domains before lowering), and
+all pieces take the same captured arguments (see `capture_terms`). The result is
+one lambda `(captured_args..., extra_args...) -> begin setup...; (final_1, ...) end`
+and the values to call it with.
+
+Setup bindings are renamed per piece. Calls to pure navigation getters
+(`fused_navigation_getters()`) on known values are evaluated here and replaced
+by captured arguments, so equal objects reached through different paths (for
+example the mesh of two quadratures) get one name. Then equal pure definitions
+are merged (common subexpression elimination), which keeps one copy of each
+integration array for all kernels. Buffer allocations and closures are never
+merged. Kernels, parameter refresh, and per-kernel scratch stay separate.
+"""
+function ast_fuse_initializations(pieces,captured_values)
+    is_name(node) = node isa Symbol
+    is_form(node,head) = node isa Expr && node.head === head
+    function block_statements(node)
+        statements = Any[]
+        function visit(node)
+            if is_form(node,:block)
+                foreach(visit,node.args)
+            elseif !(node isa LineNumberNode)
+                push!(statements,node)
+            end
+        end
+        visit(node)
+        statements
+    end
+    function argument_names(node)
+        is_name(node) && return Symbol[node]
+        is_form(node,:tuple) && return reduce(vcat,map(argument_names,node.args);init=Symbol[])
+        Symbol[]
+    end
+    function substitute(node,map)
+        if node isa Symbol
+            return get(map,node,node)
+        elseif node isa Expr
+            node.head === :quote && return node
+            return Expr(node.head,(substitute(arg,map) for arg in node.args)...)
+        end
+        node
+    end
+    contains_lambda(node) = node isa Expr && (node.head === :(->) || any(contains_lambda,node.args))
+    resolve(node) = ast_resolve_function(node)
+    is_buffer(rhs) = rhs isa Expr && rhs.head === :call && resolve(first(rhs.args)) in fused_buffer_functions()
+    is_literal(arg) = !(arg isa Symbol || arg isa Expr || arg isa QuoteNode || arg isa LineNumberNode)
+
+    args = argument_names(first(first(pieces).args))
+    @assert all(piece -> argument_names(first(piece.args)) == args,pieces)
+    @assert length(args) == length(captured_values)
+    known = Dict{Symbol,Any}(zip(args,captured_values))
+    value_names = IdDict{Any,Symbol}()
+    for (name,value) in zip(args,captured_values)
+        haskey(value_names,value) || (value_names[value] = name)
+    end
+    extra_args,extra_values = Symbol[],Any[]
+    function captured_name(value)
+        get!(value_names,value) do
+            name = Symbol("captured_arg_",length(args)+length(extra_args)+1)
+            push!(extra_args,name)
+            push!(extra_values,value)
+            known[name] = value
+            name
+        end
+    end
+
+    fused = Any[]
+    definitions = Dict{Any,Symbol}()
+    finals = Any[]
+    for (i,piece) in enumerate(pieces)
+        statements = block_statements(last(piece.args))
+        final = pop!(statements)
+        renames = Dict{Symbol,Any}()
+        for statement in statements
+            if is_form(statement,:(=)) && is_name(first(statement.args))
+                name = first(statement.args)
+                renames[name] = Symbol(name,"_k",i)
+            end
+        end
+        aliases = Dict{Symbol,Any}()
+        for statement in statements
+            statement = substitute(substitute(statement,renames),aliases)
+            if !(is_form(statement,:(=)) && is_name(first(statement.args)))
+                push!(fused,statement)
+                continue
+            end
+            binding,rhs = statement.args
+            if is_form(rhs,:call) && resolve(first(rhs.args)) in fused_navigation_getters() &&
+                    all(arg -> (arg isa Symbol && haskey(known,arg)) || is_literal(arg),rhs.args[2:end])
+                f = resolve(first(rhs.args))
+                values = (arg isa Symbol ? known[arg] : arg for arg in rhs.args[2:end])
+                aliases[binding] = captured_name(f(values...))
+                continue
+            end
+            if is_name(rhs) && haskey(known,rhs)
+                aliases[binding] = rhs
+                continue
+            end
+            if !is_buffer(rhs) && !contains_lambda(rhs)
+                existing = get(definitions,rhs,nothing)
+                if existing !== nothing
+                    aliases[binding] = existing
+                    continue
+                end
+                definitions[rhs] = binding
+            end
+            push!(fused,statement)
+        end
+        push!(finals,substitute(substitute(final,renames),aliases))
+    end
+    signature = Expr(:tuple,args...,extra_args...)
+    body = Expr(:block,fused...,Expr(:tuple,finals...))
+    Expr(:(->),signature,body), Any[captured_values...,extra_values...]
+end
+
+# Pure, cheap getters evaluated during fusion to canonicalize shared objects.
+fused_navigation_getters() = (domain, mesh, field, topology)
+# Calls creating private (mutable) buffers; never merged between kernels.
+fused_buffer_functions() = (alloc_zeros, zeros)
+
+function ast_resolve_function(node)
+    if node isa Symbol
+        return isdefined(GalerkinToolkit,node) ? getfield(GalerkinToolkit,node) : nothing
+    elseif node isa GlobalRef
+        return isdefined(node.mod,node.name) ? getfield(node.mod,node.name) : nothing
+    elseif node isa Expr && node.head === :. && length(node.args) == 2 && node.args[2] isa QuoteNode
+        mod = ast_resolve_function(node.args[1])
+        mod = mod === nothing && node.args[1] in (:GT,:GalerkinToolkit) ? GalerkinToolkit : mod
+        mod isa Module || return nothing
+        name = node.args[2].value
+        return isdefined(mod,name) ? getfield(mod,name) : nothing
+    elseif node isa Function
+        return node
+    end
+    nothing
+end
 
 # End of AI-generated compiler passes.

@@ -183,6 +183,13 @@ function optimize_CallTerm(callee::LeafTerm,args...)
     optimize_CallTerm_LeafTerm(callee.value,callee,args...)
 end
 
+# TODO: Math rewriting of bilinear integrands (here in optimize, not in the AST passes).
+# Factor DOF-independent vectors (unit normals and their scalar multiples) out of dot
+# products, e.g. dot(φ_i*n, φ_j*n) -> φ_i*φ_j*dot(n,n) and dot(φ_i*n, ∇φ_j) ->
+# φ_i*dot(n,∇φ_j), so that per-DOF operands are scalars. Then group the terms into few
+# rank-one products, e.g. φ_i*r_j + r_i*φ_j with r_j = penalty*φ_j - n⋅∇φ_j/2 for the SIPG
+# skeleton, as in the handwritten kernels. Today jump/mean terms keep SVector{3} operands
+# per DOF, and the skeleton kernel does three 3-vector dot products per matrix entry.
 function optimize_CallTerm_LeafTerm(value,callee,args...)
     callee2 = optimize(callee)
     args2 = map(optimize,args)
@@ -214,6 +221,12 @@ function optimize_CallTerm_RefTerm(container,callee,args...)
     CallTerm(callee2,args2)
 end
 
+# TODO: Indexing the coordinate in an integrand (e.g. `x->x[1]*v(x)`) loops here
+# forever: the RefTerm of a CoordinateTerm is not rewritten, so the rebuilt call
+# is optimized again. Skeleton side selection (`u[1](x)`, `n[2](x)`) terminates
+# because its RefTerm becomes the selected side. Use
+# `analytical_field(x->x[1],Ω)` meanwhile; fix together with boundary
+# conditions and vector assembly.
 function optimize_CallTerm_LeafTerm(value,callee::LeafTerm,u::RefTerm,x)
     callee2 = optimize(callee)
     u2 = optimize(u)
@@ -286,6 +299,20 @@ function capture(term::AbstractTerm)
     captured_args = map(last,captured_pairs)
     captured_term = lambda_term(body,captured_args...)
     captured_term, captured_values
+end
+
+# Capture several terms with one table, so that an object used by more than one
+# term (mesh, space, quadrature, coefficient, ...) gets the same argument name in
+# all of them. Each returned term is a lambda over all captured arguments.
+function capture_terms(terms)
+    value_arg = IdDict{Any,Symbol}()
+    arg = Ref(0)
+    bodies = map(term -> capture!(value_arg,arg,Base.IdSet{Any}(),term),terms)
+    captured_pairs = collect(value_arg)
+    sort!(captured_pairs, by=last)
+    captured_values = map(first,captured_pairs)
+    captured_args = map(last,captured_pairs)
+    map(body -> lambda_term(body,captured_args...),bodies), captured_values
 end
 
 function capture!(value_arg,arg,reduced_symbols,term::LeafTerm)
@@ -768,8 +795,14 @@ function expression_TabulatedTerm(parent::FormArgumentTerm,quadrature,point,Q)
     mesh = GT.mesh(GT.domain(Q))
     mesh_expr = integration_mesh_expr(quadrature)
     mesh_face = integration_face_expr(quadrature,expression(face))
+    # Boundary/skeleton: the cell space traced on the selected side. The side is
+    # built as for unit normals and DOFs (integration_side_expr), not from the
+    # captured faces_around, so the kernel shares one side cell and Jacobian.
+    location = parent.D == num_dims(GT.domain(Q)) ? FaceLocation(mesh_face) :
+        FaceSideLocation(mesh_face,integration_side_expr(parent.D,GT.domain(Q),quadrature,
+            expression(face),expression(the_face_around)))
     shape = shape_function_expr(func,mesh,V,Q,mesh_expr,expression(space),quadrature,
-        mesh_face,point,expression(dof))
+        location,point,expression(dof))
     mask = :(($(expression(face_around)) == $(expression(the_face_around))) &&
         ($(expression(field)) == $(expression(the_field))))
     :(ifelse($mask,$shape,zero($shape)))
@@ -1057,8 +1090,21 @@ end
 
 function expression_TabulatedTerm(parent::UnitNormalTerm,quadrature,point)
     (face,the_face_around) = map(expression,dependencies(parent))
-    # TODO: access it in another way, but implement it later for DG
     :(unit_normal_accessor($quadrature)($face,$the_face_around)($point))
+end
+
+# Outward normal of the cell on the selected side, from plain integration data.
+function expression_TabulatedTerm(parent::UnitNormalTerm,quadrature,point,Q)
+    (face,the_face_around) = map(expression,dependencies(parent))
+    domain = GT.domain(Q)
+    mesh = GT.mesh(domain)
+    num_dims(domain)+1 == num_dims(mesh) ||
+        throw(ArgumentError("Unit normals are defined on (D-1)-faces"))
+    # Boundary normals carry no side (a captured `nothing`): faces_around gives it.
+    side = integration_side_expr(num_dims(mesh),domain,quadrature,face,the_face_around)
+    mesh_expr = integration_mesh_expr(quadrature)
+    mesh_face = integration_face_expr(quadrature,face)
+    unit_normal_expr(mesh,Q,mesh_expr,quadrature,FaceSideLocation(mesh_face,side),point)
 end
 
 #function expression(term::TabulatedTerm{<:UnitNormalTerm})
@@ -1144,21 +1190,25 @@ end
 function generate_assemble_vector(execution::AbstractAssemblyExecution,
         contribution::DomainContribution,space::AbstractSpace;
         parameters=(),optimize_options=nothing,allocation=nothing)
-    term_0 = write_assemble_vector(contribution,space; optimize_options,allocation)
-    term_1 = optimize(term_0)
-    term_2 = parametrize(term_1,parameters...)
-    term_3, captured_data = capture(term_2)
-    expr_0 = expression(term_3)
-    workspaces = assembly_uses_workers(execution)
-    if workspaces
-        domain_face_symbol = bindings(term_1)[2]
-        expr_0 = ast_element_range_assembly(expr_0,domain_face_symbol)
+    only(generate_assemble_vectors(execution,(contribution,),space,(allocation,);
+        parameters,optimize_options))
+end
+
+"""
+    generate_assemble_vectors(execution, contributions, space, allocations; parameters, optimize_options)
+
+Generate one assembly kernel per contribution, with a single fused initialization
+shared by all of them (see `fuse_assembly_terms`). Returns a tuple with one
+prepare function per contribution, in order.
+"""
+function generate_assemble_vectors(execution::AbstractAssemblyExecution,
+        contributions,space::AbstractSpace,allocations;
+        parameters=(),optimize_options=nothing)
+    terms = map(contributions,allocations) do contribution,allocation
+        optimize(write_assemble_vector(contribution,space;optimize_options,allocation))
     end
-    expr_1 = ast_initialization_code_motion(expr_0;workspaces)
-    f = evaluate(expr_1,captured_data,execution)
-    # expr_1 = statements_expr(expr_0)
-    # f = evaluate(expr_1,captured_data)
-    f
+    fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
+        workspaces=assembly_uses_workers(execution))
 end
 
 function write_assemble_vector(contribution::DomainContribution,space::AbstractSpace;optimize_options=nothing,allocation=nothing)
@@ -1180,28 +1230,86 @@ end
 
 function generate_assemble_matrix(execution::Union{SerialExecution,CPUThreadedExecution},
         contribution,trial_space,test_space,prototype;parameters,optimize_options)
-    generate_assemble_matrix_impl(contribution,trial_space,test_space;
-        parameters,optimize_options,allocation=prototype,workspaces=assembly_uses_workers(execution),
-        workspace_backend=execution)
+    only(generate_assemble_matrices(execution,(contribution,),trial_space,test_space,(prototype,);
+        parameters,optimize_options))
+end
+
+"""
+    generate_assemble_matrices(execution, contributions, trial_space, test_space, prototypes; parameters, optimize_options)
+
+Generate one assembly kernel per contribution, with a single fused initialization
+shared by all of them (see `fuse_assembly_terms`). `prototypes` holds the
+allocation argument of each contribution. Returns a tuple with one prepare
+function per contribution, in order. The CUDA extension adds a method for
+`CUDAExecution`.
+"""
+function generate_assemble_matrices(execution::Union{SerialExecution,CPUThreadedExecution},
+        contributions,trial_space,test_space,prototypes;parameters=(),optimize_options=nothing)
+    terms = map(contributions,prototypes) do contribution,prototype
+        optimize(write_assemble_matrix(contribution,trial_space,test_space;
+            optimize_options,allocation=prototype,workspace_backend=execution))
+    end
+    fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
+        workspaces=assembly_uses_workers(execution))
 end
 
 function generate_assemble_matrix_impl(contribution::DomainContribution,space_trial::AbstractSpace,space_test::AbstractSpace;
         parameters=(),optimize_options=nothing,allocation=nothing,workspaces=false,workspace_backend=nothing)
-    term_0 = write_assemble_matrix(contribution,space_trial,space_test;optimize_options,allocation,workspace_backend)
-    term_1 = optimize(term_0)
-    term_2 = parametrize(term_1,parameters...)
-    term_3, captured_data = capture(term_2)
-    expr_0 = expression(term_3)
-    if workspaces
-        domain_face_symbol = bindings(term_1)[2]
-        expr_0 = ast_element_range_assembly(expr_0,domain_face_symbol)
-    end
-    expr_1 = ast_initialization_code_motion(expr_0;workspaces)
-    f = evaluate(expr_1,captured_data,something(workspace_backend,SerialExecution()))
-    # expr_1 = statements_expr(expr_0)
-    # f = evaluate(expr_1,captured_data)
-    f
+    term = optimize(write_assemble_matrix(contribution,space_trial,space_test;
+        optimize_options,allocation,workspace_backend))
+    execution = something(workspace_backend,SerialExecution())
+    only(fuse_assembly_terms(execution,(term,),(GT.domain(contribution),),parameters;workspaces))
 end
+
+
+"""
+    fuse_assembly_terms(execution, terms, domains, parameters; workspaces, lowering_backend=nothing)
+
+Lower optimized assembly terms (one per integration domain) to kernels with one
+fused initialization: the terms are captured jointly, each one is lowered by
+`ast_initialization_code_motion`, and `ast_fuse_initializations` merges their
+captured-data setup, so each integration array is built (and, on a device,
+uploaded) once for all kernels. Kernels for empty domains are not generated.
+Returns a tuple with the evaluated result of each term.
+"""
+function fuse_assembly_terms(execution,terms,domains,parameters;workspaces,lowering_backend=nothing)
+    results = Any[empty_assembly_prepare(execution) for _ in terms]
+    fused,values,active = fused_assembly_expression(terms,domains,parameters;workspaces,lowering_backend)
+    isempty(active) && return Tuple(results)
+    for (i,result) in zip(active,evaluate(fused,values,execution))
+        results[i] = result
+    end
+    Tuple(results)
+end
+
+# The fused (unevaluated) expression, its captured values, and the indices of
+# the terms with a nonempty domain, which are the entries of its result tuple.
+# Empty domains are excluded here, so the kernels carry no empty-domain guard and
+# their initialization (which reads the first face) only runs on nonempty domains.
+# `lower_piece(i, piece)` post-processes the lowered piece of term `i` before
+# fusion (the CUDA extension bakes its scatter widths there).
+function fused_assembly_expression(terms,domains,parameters;workspaces=false,lowering_backend=nothing,
+        lower_piece=(i,piece)->piece)
+    active = findall(domain -> num_faces(domain) != 0,collect(domains))
+    isempty(active) && return nothing,Any[],active
+    parametrized = map(i -> parametrize(terms[i],parameters...),active)
+    captured_terms,captured_values = capture_terms(parametrized)
+    pieces = map(active,captured_terms) do i,captured
+        expr = expression(captured)
+        if workspaces
+            expr = ast_element_range_assembly(expr,bindings(terms[i])[2])
+        end
+        piece = ast_initialization_code_motion(expr;workspaces,workspace_backend=lowering_backend)
+        lower_piece(i,piece)
+    end
+    fused,values = ast_fuse_initializations(pieces,captured_values)
+    fused,values,active
+end
+
+empty_assembly_kernel(args...) = nothing
+empty_assembly_prepare(execution) = (parameters...) -> empty_assembly_kernel
+empty_assembly_prepare(::CPUThreadedExecution) =
+    (parameters...) -> PreparedElementAssembly(empty_assembly_kernel,previous -> ())
 
 function write_assemble_matrix(contribution::DomainContribution,space_trial::AbstractSpace,space_test::AbstractSpace;
         optimize_options=nothing,allocation=nothing,workspace_backend=nothing)
@@ -1571,11 +1679,9 @@ function expression(term::MatrixAssemblyTerm)
         body_optimized = substitute_element_csc_contribution_bases(body_optimized,alloc_prototype)
     end
     # display(body_optimized)
-    expr = quote 
+    # Empty domains are excluded before lowering (fused_assembly_expression).
+    expr = quote
         $alloc_arg -> begin
-            if GT.num_faces(GT.domain($quadrature)) == 0
-                return
-            end
             $body_optimized
         end
     end

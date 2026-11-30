@@ -14,6 +14,14 @@ function Core.kwcall(kwargs::NamedTuple{(:name,),Tuple{CUDAAssemblyCompilerOptio
     CUDACompilerBackend.CompilerConfig(config;opt_level=options.opt_level)
 end
 
+# `fastmath=true` flags every floating-point instruction, including `llvm.sqrt`,
+# which GPUCompiler then approximates. The NVVM intrinsics stay correctly rounded,
+# so face measures and unit normals keep full accuracy at no measurable cost.
+CUDA.@device_override GT.ieee_sqrt(x::Float64) =
+    ccall("llvm.nvvm.sqrt.rn.d",llvmcall,Float64,(Float64,),x)
+CUDA.@device_override GT.ieee_sqrt(x::Float32) =
+    ccall("llvm.nvvm.sqrt.rn.f",llvmcall,Float32,(Float32,),x)
+
 function GT.validate_matrix_assembly(execution::GT.CUDAExecution)
     CUDA.functional(true) || throw(ArgumentError("CUDA matrix assembly requires a functional GPU"))
     hasfield(CUDACompilerBackend.CompilerConfig,:opt_level) || throw(ArgumentError(

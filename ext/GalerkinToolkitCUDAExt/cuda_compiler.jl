@@ -102,7 +102,8 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
     # entries. Keep their tables in device memory instead of expanding the
     # kernel argument into one scalar/static vector per tabulated entry.
     numeric_getters = (:face_nodes,:node_coordinates,:reference_gradients,
-        :reference_tabulator,:domain_faces,:reference_weights)
+        :reference_tabulator,:domain_faces,:reference_weights,
+        :face_side_cells,:face_side_lfaces,:face_side_traces,:reference_normals)
     function symbols!(names,node)
         name = GT.ast_leaf_value(node)
         if name isa Symbol
@@ -215,12 +216,32 @@ end
 
 function GT.generate_assemble_matrix(execution::GT.CUDAExecution,contribution,trial_space,test_space,
         prototype;parameters,optimize_options)
-    prepared = generate_cuda_matrix(execution,contribution,trial_space,test_space,prototype;
+    only(GT.generate_assemble_matrices(execution,(contribution,),trial_space,test_space,(prototype,);
+        parameters,optimize_options))
+end
+
+# Adapt to CuArray, uploading each host array once: kernels of one form share
+# their fused initialization, so shared integration arrays are identical objects.
+struct SharedCuArrayAdaptor
+    uploads::IdDict{Any,Any}
+end
+
+SharedCuArrayAdaptor() = SharedCuArrayAdaptor(IdDict{Any,Any}())
+
+function Adapt.adapt_storage(adaptor::SharedCuArrayAdaptor,array::AbstractArray)
+    get!(() -> Adapt.adapt_storage(CuArray,array),adaptor.uploads,array)
+end
+
+function GT.generate_assemble_matrices(execution::GT.CUDAExecution,contributions,trial_space,test_space,
+        prototypes;parameters=(),optimize_options=nothing)
+    prepared = generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
-    device = Adapt.adapt(CuArray,prepared)
-    isbitstype(typeof(CUDA.cudaconvert(device))) || throw(ArgumentError(
-        "Generated CUDA kernel inputs must be device-compatible numeric data"))
-    device
+    devices = Adapt.adapt(SharedCuArrayAdaptor(),prepared)
+    for device in devices
+        isbitstype(typeof(CUDA.cudaconvert(device))) || throw(ArgumentError(
+            "Generated CUDA kernel inputs must be device-compatible numeric data"))
+    end
+    devices
 end
 
 # Bake the prepared lookup width and packed dimensions into the device call.
@@ -241,25 +262,39 @@ function ast_cuda_contributions(node,index_type)
     GT.ast_replace_children(node,map(child->ast_cuda_contributions(child,index_type),children)...)
 end
 
-function generate_cuda_matrix(execution,contribution,trial_space,test_space,prototype;
+# Host-side programs (kernel and host data) of all contributions of a form, with
+# one fused initialization. Device upload happens in generate_assemble_matrices.
+function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
     GT.num_fields(trial_space) == GT.num_fields(test_space) == 1 ||
-        throw(ArgumentError("CUDA matrix generation currently supports single-field CG spaces"))
-    domain = GT.domain(contribution)
-    GT.num_dims(domain) == GT.num_dims(GT.domain(trial_space)) == GT.num_dims(GT.domain(test_space)) ||
-        throw(ArgumentError("CUDA matrix generation currently supports volume assembly"))
-    GT.num_faces(domain) == 0 && return CUDAAssemblyProgram(empty_cuda_assembly!,())
-    term = GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
-        optimize_options,allocation=prototype,workspace_backend=execution))
-    captured,values = GT.capture(GT.parametrize(term,parameters...))
-    domain_face_symbol = GT.bindings(term)[2]
-    expression = GT.ast_element_range_assembly(GT.expression(captured),domain_face_symbol)
-    lowered = GT.ast_initialization_code_motion(expression;workspaces=true,workspace_backend=execution)
-    storage = GT.element_csc_matrix_storage(prototype.allocation)
-    positions = GT.element_csc_single_domain_cache(storage).positions
-    lowered = ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
-    kernel,data = GT.evaluate(lowered,values,execution)
-    CUDAAssemblyProgram(kernel,data)
+        throw(ArgumentError("CUDA matrix generation currently supports single-field spaces"))
+    # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces.
+    D = GT.num_dims(GT.domain(trial_space))
+    GT.num_dims(GT.domain(test_space)) == D ||
+        throw(ArgumentError("CUDA matrix generation requires trial and test spaces of one dimension"))
+    for contribution in contributions
+        d = GT.num_dims(GT.domain(contribution))
+        d == D || d+1 == D ||
+            throw(ArgumentError("CUDA matrix generation supports volume, boundary and skeleton integrals"))
+    end
+    terms = map(contributions,prototypes) do contribution,prototype
+        GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
+            optimize_options,allocation=prototype,workspace_backend=execution))
+    end
+    # Bake each kernel's lookup index width before fusing the initialization.
+    function lower_piece(i,lowered)
+        storage = GT.element_csc_matrix_storage(prototypes[i].allocation)
+        positions = GT.element_csc_single_domain_cache(storage).positions
+        ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
+    end
+    fused,values,active = GT.fused_assembly_expression(terms,map(GT.domain,contributions),parameters;
+        workspaces=true,lowering_backend=execution,lower_piece)
+    programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in contributions]
+    isempty(active) && return Tuple(programs)
+    for (i,(kernel,data)) in zip(active,GT.evaluate(fused,values,execution))
+        programs[i] = CUDAAssemblyProgram(kernel,data)
+    end
+    Tuple(programs)
 end
 
 @inline empty_cuda_assembly!(allocation,data,worker,parameters) = nothing

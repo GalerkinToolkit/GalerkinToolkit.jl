@@ -19,39 +19,191 @@ face_nodes(a::MeshIntegrationData) = a.face_nodes
 reference_gradients(a::MeshIntegrationData) = a.reference_gradients
 reference_weights(a::MeshIntegrationData) = a.reference_weights
 
-# lower the mesh to plain arrays with a fixed data layout
-# TODO: support the boundary/skeleton, and reuse the memory.
-function mesh_integration_data(mesh::AbstractMesh, Q::AbstractQuadrature)
-    # TODO: get a subset, like boundary, dimension (now we assume that it is complexified), etc.
-    dom = GT.domain(Q)
-    d = num_dims(dom)
-    node_coordinates = GT.node_coordinates(mesh)
-    layout = ElementMajorLayout() # TODO: prepare the requested layout directly
-    face_nodes = GT.face_nodes(mesh, d)  
+# Generated code does not use MeshIntegrationData. It requests the minimal
+# bundles below, each keyed only by the objects that determine its contents:
+#   mesh_coordinate_data(mesh)          global node coordinates, all dimensions
+#   mesh_face_node_data(mesh, Val(d))   packed face -> node table of dimension d
+#   reference_geometry_data(mesh, Q)    reference gradients and weights of a rule
+# Kernels sharing a mesh call the same constructors with the same arguments, so
+# fusing their initialization (common subexpression elimination) keeps a single
+# copy of each array, and unused bundles are never built.
 
-    reference_ids = face_reference_id(mesh)
-    rid = reference_ids[d+1][1] # assuming that there is only 1 element type in the mesh or the selected subset.
-    @assert all(x -> x == rid, reference_ids[d+1]) 
-    # Maybe we need to remove this layer of abstraction of MeshQuadrature and FaceQuadrature
-    
-    # remove jagged array. use the same array size for all
+# Global node coordinates of a mesh, shared by every dimension and domain.
+struct MeshCoordinateData{L,A}
+    layout::L # ElementMajorLayout or EntryMajorLayout
+    node_coordinates::A # element-major: the mesh's Vector{SVector}, aliased, [node]
+                        # entry-major: Matrix, indexed by node_coordinates[node, d]
+end
+
+mesh_coordinate_data(mesh::AbstractMesh) =
+    MeshCoordinateData(ElementMajorLayout(), GT.node_coordinates(mesh))
+
+node_coordinates(a::MeshCoordinateData) = a.node_coordinates
+
+# Face -> node connectivity of one dimension, with a uniform static node count.
+struct MeshFaceNodeData{L,B}
+    layout::L # ElementMajorLayout or EntryMajorLayout
+    face_nodes::B # element-major: Vector{SVector{N,Ti}}, indexed by face_nodes[face][node]
+                  # entry-major: Matrix, indexed by face_nodes[face, node]
+end
+
+function mesh_face_node_data(mesh::AbstractMesh, ::Val{d}) where d
+    face_nodes = GT.face_nodes(mesh, d)
     # NOTE: The runtime node count makes the result type uninferred here.
     # Cached assembly performs this packing once during setup; the resulting
     # Vector{SVector{N,Ti}} is concrete and captured by the specialized kernel,
     # keeping this uncertainty out of the assembly loops.
-    static_face_nodes = SVector{length(first(face_nodes))}.(face_nodes)
+    nnodes = isempty(face_nodes) ? 0 : length(first(face_nodes))
+    @assert all(nodes -> length(nodes) == nnodes, face_nodes)
+    MeshFaceNodeData(ElementMajorLayout(), SVector{nnodes}.(face_nodes))
+end
 
+face_nodes(a::MeshFaceNodeData) = a.face_nodes
 
-    # gradients tabulation from the reference accessors. 
-    # TODO: check correctness. Also check the number of quadrature points / DOFs per simplex element
+# Reference geometry of one integration rule: geometry shape gradients and weights.
+struct ReferenceGeometryData{C,D}
+    reference_gradients::C # Matrix{SVector}, indexed by reference_gradients[node, point]
+    reference_weights::D   # Vector, indexed by reference_weights[point]
+end
+
+function reference_geometry_data(mesh::AbstractMesh, Q::AbstractQuadrature)
+    d = num_dims(GT.domain(Q))
+    reference_ids = face_reference_id(mesh)
+    rid = reference_ids[d+1][1] # assuming that there is only 1 element type in the mesh or the selected subset.
+    @assert all(x -> x == rid, reference_ids[d+1])
+    # TODO: if simplex: only store 1 quadrature point
     ref_quadrature = reference_quadratures(Q)[rid]
-    reference_weights = weights(ref_quadrature)
     point_to_x = coordinates(ref_quadrature)
-    
     refface = reference_spaces(mesh, Val(d))[rid]
-    reference_gradients = collect(permutedims(tabulator(refface)(ForwardDiff.gradient,point_to_x), (2, 1))) 
+    gradients = collect(permutedims(tabulator(refface)(ForwardDiff.gradient,point_to_x), (2, 1)))
+    ReferenceGeometryData(gradients, weights(ref_quadrature))
+end
 
-    MeshIntegrationData(layout, node_coordinates, static_face_nodes, reference_gradients, reference_weights)
+reference_gradients(a::ReferenceGeometryData) = a.reference_gradients
+reference_weights(a::ReferenceGeometryData) = a.reference_weights
+
+# Boundary and skeleton integrals evaluate cell data on the d-faces of D-cells,
+# d+1 == D, assuming a single reference cell type. A trace id combines the local
+# face of the d-face in the cell and the permutation of its nodes:
+# trace = lface + nlfaces*(perm-1). Trace tables store every trace consecutively
+# for each quadrature point column, so they are indexed like the cell tables,
+# [dof, flat point] with flat point = point + npoints*(trace-1) (see table_point_expr).
+
+# Incident cells of each mesh d-face, per side.
+struct MeshFaceSideData{A,B,C}
+    cells::A  # Matrix{Ti}, [side, mesh d-face] -> incident D-cell (0 if none)
+    lfaces::B # Matrix{Ti}, [side, mesh d-face] -> local face id in that cell
+    traces::C # Matrix{Ti}, [side, mesh d-face] -> trace id
+end
+
+function mesh_face_side_data(mesh::AbstractMesh, ::Val{d}, ::Val{D}) where {d,D}
+    topo = topology(mesh)
+    face_cells, face_lfaces = face_incidence_ext(topo, d, D)
+    cell_lface_perm = face_permutation_ids(topo, D, d)
+    nlfaces = num_reference_traces(mesh, Val(d), Val(D))[1]
+    Ti = eltype(face_cells.data)
+    nfaces = length(face_cells)
+    cells, lfaces, traces = zeros(Ti, 2, nfaces), zeros(Ti, 2, nfaces), zeros(Ti, 2, nfaces)
+    for face in 1:nfaces
+        face_to_cells, face_to_lfaces = face_cells[face], face_lfaces[face]
+        length(face_to_cells) <= 2 ||
+            throw(ArgumentError("A $d-face has more than two incident $D-faces"))
+        for side in eachindex(face_to_cells)
+            cell, lface = face_to_cells[side], face_to_lfaces[side]
+            perm = cell_lface_perm[cell][lface]
+            cells[side, face] = cell
+            lfaces[side, face] = lface
+            traces[side, face] = lface + nlfaces*(perm-1)
+        end
+    end
+    MeshFaceSideData(cells, lfaces, traces)
+end
+
+face_side_cells(a::MeshFaceSideData) = a.cells
+face_side_lfaces(a::MeshFaceSideData) = a.lfaces
+face_side_traces(a::MeshFaceSideData) = a.traces
+
+function single_reference_id(face_to_rid)
+    isempty(face_to_rid) && return 1
+    rid = first(face_to_rid)
+    all(==(rid), face_to_rid) || throw(ArgumentError(
+        "Integration data assume a single reference element per dimension"))
+    rid
+end
+
+# Local d-face -> node-permutation -> map from reference d-face to reference D-cell.
+# This is the map used by the legacy trace accessors (shape_function_accessor_reference_skeleton).
+function reference_trace_maps(mesh::AbstractMesh, ::Val{d}, ::Val{D}) where {d,D}
+    drid = single_reference_id(face_reference_id(mesh, d))
+    Drid = single_reference_id(face_reference_id(mesh, D))
+    reference_map(reference_spaces(mesh, Val(d))[drid], reference_spaces(mesh, Val(D))[Drid])
+end
+
+# (number of local faces, number of node permutations) of the reference cell.
+function num_reference_traces(mesh::AbstractMesh, vd::Val, vD::Val)
+    maps = reference_trace_maps(mesh, vd, vD)
+    length(maps), maximum(length, maps; init=0)
+end
+
+# Trace table of a D-dimensional space on the d-faces of its cells: the points
+# of the d-dimensional quadrature mapped into each local face with each node
+# permutation, [dof, point + npoints*(trace-1)].
+function trace_tabulation(f, V::AbstractSpace, Q::AbstractQuadrature)
+    dom = GT.domain(Q)
+    mesh = GT.mesh(dom)
+    d = num_dims(dom)
+    D = num_dims(GT.domain(V))
+    maps = reference_trace_maps(mesh, Val(d), Val(D))
+    nlfaces, nperms = length(maps), maximum(length, maps; init=0)
+    drid = single_reference_id(face_reference_id(mesh, d))
+    points = coordinates(reference_quadratures(Q)[drid])
+    npoints = length(points)
+    reffe = reference_spaces(V)[single_reference_id(face_reference_id(V))]
+    first_table = tabulate_shape_functions(f, reffe, map(first(first(maps)), points))
+    table = similar(first_table, size(first_table, 1), npoints*nlfaces*nperms)
+    fill!(table, zero(eltype(table)))
+    for lface in 1:nlfaces, perm in eachindex(maps[lface])
+        trace = lface + nlfaces*(perm-1)
+        table[:, (1:npoints) .+ npoints*(trace-1)] =
+            tabulate_shape_functions(f, reffe, map(maps[lface][perm], points))
+    end
+    table
+end
+
+# Outward unit normals of the local faces of the reference cell.
+struct ReferenceNormalData{A}
+    reference_normals::A # Vector{SVector{D}}, [local face]
+end
+
+function reference_normal_data(mesh::AbstractMesh, ::Val{D}) where D
+    Drid = single_reference_id(face_reference_id(mesh, D))
+    refcell = reference_spaces(mesh, Val(D))[Drid]
+    ReferenceNormalData(collect(GT.normals(GT.mesh(GT.domain(refcell)))))
+end
+
+reference_normals(a::ReferenceNormalData) = a.reference_normals
+
+# Square root of the generated geometry (face measures and unit normals). It stays
+# correctly rounded under `fastmath`: CUDA.jl's fast math lowers FP64 `sqrt` to
+# `rcp.approx(rsqrt.approx(x))` (about 1e-6 relative), so the CUDA extension maps
+# this function to `sqrt.rn` on the device. On the CPU it is `Base.sqrt`.
+@inline ieee_sqrt(x) = Base.sqrt(x)
+@inline ieee_norm(v) = ieee_sqrt(v⋅v)
+
+# A zero vector stays zero, as in map_unit_normal.
+@inline function unit_vector(v)
+    m = ieee_norm(v)
+    m < eps(typeof(m)) ? zero(v) : v/m
+end
+
+# Combined bundle of the bundles above, kept for direct (non-generated) use.
+function mesh_integration_data(mesh::AbstractMesh, Q::AbstractQuadrature)
+    d = num_dims(GT.domain(Q))
+    geometry = reference_geometry_data(mesh, Q)
+    MeshIntegrationData(ElementMajorLayout(),
+        node_coordinates(mesh_coordinate_data(mesh)),
+        face_nodes(mesh_face_node_data(mesh, Val(d))),
+        reference_gradients(geometry), reference_weights(geometry))
 end
 
 
@@ -65,17 +217,6 @@ domain_integration_data(domain) = DomainIntegrationData(GT.faces(domain))
 domain_faces(data::DomainIntegrationData) = data.domain_faces
 
 
-# Prepared only by expressions that need higher-dimensional incident cells.
-struct FaceIncidenceData{A}
-    face_cells::A # CPU: typically JaggedArray{Ti,Tp}, with integer IDs Ti and row pointers Tp.
-                  # [mesh_face][side] -> incident D-dimensional mesh cell ID.
-                  # Aliases the topology's d-face-to-D-cell incidence array.
-end
-
-face_incidence_data(mesh, d, D) = FaceIncidenceData(face_incidence(topology(mesh), d, D))
-face_cells(data::FaceIncidenceData) = data.face_cells
-
-
 # check whether it is possible to load the layout and type to the GPU, although these are only used for construction and type inference
 struct SpaceIntegrationData{F,A}
     # layout::L # ElementMajorLayout or EntryMajorLayout
@@ -87,33 +228,41 @@ end
 
 reference_tabulator(a::SpaceIntegrationData) = a.reference_tabulator
 
+# Tabulation of `f` applied to the shape functions of V at the points of Q. If Q
+# integrates over the cells of V, the table is [dof, point] (cell_tabulation). If Q
+# integrates over the (D-1)-faces of V's D-cells (boundary and skeleton integrals),
+# it is the trace table [dof, point + npoints*(trace-1)] (trace_tabulation).
 function space_integration_data(f, V::AbstractSpace, Q::AbstractQuadrature)
+    d = num_dims(GT.domain(Q))
+    D = num_dims(GT.domain(V))
+    # The table snapshots parameters captured by f; rebuild it when they change.
+    d == D && return SpaceIntegrationData(f, cell_tabulation(f, V, Q))
+    d+1 == D && return SpaceIntegrationData(f, trace_tabulation(f, V, Q))
+    throw(ArgumentError("Cannot tabulate a $D-dimensional space at $d-dimensional quadrature points"))
+end
+
+function cell_tabulation(f, V::AbstractSpace, Q::AbstractQuadrature)
     dom = GT.domain(Q)
     mesh = GT.mesh(dom)
     d = num_dims(dom)
-
     reference_ids = face_reference_id(mesh)
     rid = reference_ids[d+1][1] # assuming that there is only 1 element type in the mesh or the selected subset.
-    @assert all(x -> x == rid, reference_ids[d+1]) 
-    
+    @assert all(x -> x == rid, reference_ids[d+1])
+    point_to_x = coordinates(reference_quadratures(Q)[rid])
+    tabulate_shape_functions(f, reference_spaces(V)[rid], point_to_x)
+end
 
-    # tabulation from the reference accessors. 
-    ref_quadrature = reference_quadratures(Q)[rid]
-    # reference_weights = weights(ref_quadrature)
-    point_to_x = coordinates(ref_quadrature)
-    refface = reference_spaces(V)[rid]
-    reference_tabulator = if f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian
-        collect(permutedims(tabulator(refface)(f,point_to_x), (2, 1)))
+is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian
+
+function tabulate_shape_functions(f, reffe, points)
+    if is_tabulated_function(f)
+        collect(permutedims(tabulator(reffe)(f, points), (2, 1)))
     else
         # General operators need the complete shape, after the basis change.
         # In particular, nonlinear operators cannot be applied to the primal
         # basis before multiplying by the basis transformation matrix.
-        reference_functions = shape_functions(refface)
-        [f(s, x) for s in reference_functions, x in point_to_x]
+        [f(s, x) for s in shape_functions(reffe), x in points]
     end
-
-    # The table snapshots parameters captured by f; rebuild it when they change.
-    SpaceIntegrationData(f, reference_tabulator)
 end
 
 
@@ -137,18 +286,28 @@ face_dofs(data::DOFData) = data.face_dofs
 # element-major vectors/matrices of StaticArrays keep their isbits element types.
 # Reference tabulations are transferred as arrays, independently of their size.
 Adapt.@adapt_structure MeshIntegrationData
+Adapt.@adapt_structure MeshCoordinateData
+Adapt.@adapt_structure MeshFaceNodeData
+Adapt.@adapt_structure ReferenceGeometryData
+Adapt.@adapt_structure MeshFaceSideData
+Adapt.@adapt_structure ReferenceNormalData
 Adapt.@adapt_structure DomainIntegrationData
 Adapt.@adapt_structure SpaceIntegrationData
 Adapt.@adapt_structure DOFData
 
+# DOFs of the cell of `space` at mesh face `face_expr`: the face itself for interior
+# integrals, the cell on side `face_around_expr` for boundary and skeleton integrals.
+# The side cell is read with the same expression as in the geometry (jacobian_expr,
+# with the side from integration_side_expr), so a kernel loads it once.
 function dofs_expr(space, integration_domain, space_expr, mesh_expr, face_expr, face_around_expr)
     D = num_dims(space)
     d = num_dims(integration_domain)
     cell_expr = if d == D
         face_expr
+    elseif d+1 == D
+        :(face_side_cells($(face_side_data_expr(mesh_expr, d)))[$face_around_expr, $face_expr])
     else
-        incidence_expr = :(face_cells(face_incidence_data($mesh_expr, $d, $D)))
-        :($incidence_expr[$face_expr][$face_around_expr])
+        throw(ArgumentError("DOFs of $D-cells on $d-faces are only supported for d == D or d+1 == D"))
     end
     :(view(face_dofs(DOFData($space_expr)),:,$cell_expr))
 end
@@ -165,9 +324,14 @@ function field_dofs_expr(space, integration_domain, space_expr, quadrature_expr,
     :(($(expressions...),)[$field_expr])
 end
 
-function integration_side_expr(space, integration_domain, quadrature_expr, face_expr, side_expr)
+# Side of the D-cell around the integration face `face_expr` (domain-local) whose
+# data are evaluated: the domain's faces_around for boundary integrals, `side_expr`
+# otherwise. Form arguments, unit normals and DOFs all take the side from here, so
+# their expressions are equal and a kernel loads the side and the cell once.
+integration_side_expr(space, args...) = integration_side_expr(num_dims(space), args...)
+
+function integration_side_expr(D::Integer, integration_domain, quadrature_expr, face_expr, side_expr)
     d = num_dims(integration_domain)
-    D = num_dims(space)
     if d+1 == D && faces_around(integration_domain) !== nothing
         return :(GT.faces_around(GT.domain($quadrature_expr))[$face_expr])
     end
@@ -318,11 +482,47 @@ GatheredJacobianSumCallable(::Sum,::Val{Unroll}) where {Sum<:JacobianSumCallable
     jacobian_sum_body_expr(Di,Dj,Z,N;is_simplex=Simplex,gathered=true,unroll_nodes=Unroll)
 end
 
+# Expressions requesting the minimal integration bundles (see compiler_data.jl).
+node_coordinates_expr(mesh_expr) = :(node_coordinates(mesh_coordinate_data($mesh_expr)))
+face_nodes_expr(mesh_expr, d) = :(face_nodes(mesh_face_node_data($mesh_expr, $(Val(d)))))
+reference_geometry_expr(mesh_expr, Q_expr) = :(reference_geometry_data($mesh_expr, $Q_expr))
+
+# Where the expression helpers evaluate cell data, relative to the integration face
+# (the fields are expressions). The helpers dispatch on it, so one name
+# (jacobian_expr, shape_function_expr, ...) serves interior, boundary and skeleton
+# integrals. A bare face expression stands for FaceLocation(face).
+abstract type IntegrationLocation end
+
+# The integration face itself: a cell of an interior integral, or a boundary or
+# skeleton face for its own measure.
+struct FaceLocation{F} <: IntegrationLocation
+    face::F # mesh face ID of the integration face
+end
+
+# The D-cell on side `side` of the integration (D-1)-face `face`, for boundary and
+# skeleton integrals. Its data are traced on the face (see trace_tabulation).
+struct FaceSideLocation{F,S} <: IntegrationLocation
+    face::F # mesh face ID of the integration (D-1)-face
+    side::S # 1 or 2: index of the incident cell, as in mesh_face_side_data
+end
+
+# Side data of the integration d-faces (d = num_dims of the integration domain).
+face_side_data_expr(mesh_expr, d::Integer) = :(mesh_face_side_data($mesh_expr, $(Val(d)), $(Val(d+1))))
+
+# Column of a reference table at quadrature point `q_expr`: the point for cell
+# tables, point + npoints*(trace-1) for trace tables.
+table_point_expr(Q, mesh_expr, location::FaceLocation, q_expr) = q_expr
+
+function table_point_expr(Q, mesh_expr, location::FaceSideLocation, q_expr)
+    npoints = max_num_points(Q)
+    trace_expr = :(face_side_traces($(face_side_data_expr(mesh_expr, num_dims(GT.domain(Q)))))[$(location.side), $(location.face)])
+    :($q_expr + $npoints * ($trace_expr - 1))
+end
+
 function coordinate_expr(Q, mesh_expr, Q_expr, f_expr, q_expr)
     d = num_dims(GT.domain(Q))
-    data_expr = :(mesh_integration_data($mesh_expr, $Q_expr))
-    node_to_x_expr = :(node_coordinates($data_expr))
-    lnode_to_node_expr = :(face_nodes($data_expr)[$f_expr])
+    node_to_x_expr = node_coordinates_expr(mesh_expr)
+    lnode_to_node_expr = :($(face_nodes_expr(mesh_expr, d))[$f_expr])
     space_expr = :(mesh_space($mesh_expr, Val($d)))
     space_data_expr = :(space_integration_data(value, $space_expr, $Q_expr))
     lnode_s_expr = :(reference_tabulator($space_data_expr))
@@ -332,13 +532,16 @@ end
 
 
 
-# Here we only define the code generation for CPUs. TODO: for GPUs, we need to design data collectors from global memory to local/shared mem
-function jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr) 
+jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr) =
+    jacobian_expr(mesh, Q, mesh_expr, Q_expr, FaceLocation(f_expr), q_expr)
+
+# Jacobian of the integration d-face at its quadrature point `q_expr`.
+function jacobian_expr(mesh, Q, mesh_expr, Q_expr, location::FaceLocation, q_expr)
     # mesh, quadrature rule (FaceQuadrature), 4 symbols for mesh, quadrature, face (the element) id, quadrature point id
-    data_expr = :(mesh_integration_data($mesh_expr, $Q_expr)) # TODO: add GPU convertion and hoist out the precomputation to CPU
-    lnode_to_node_expr = :(face_nodes($data_expr)[$f_expr])
-    node_to_x_expr = :(node_coordinates($data_expr))
-    lnode_s_expr = :(reference_gradients($data_expr))
+    d = num_dims(GT.domain(Q))
+    lnode_to_node_expr = :($(face_nodes_expr(mesh_expr, d))[$(location.face)])
+    node_to_x_expr = node_coordinates_expr(mesh_expr)
+    lnode_s_expr = :(reference_gradients($(reference_geometry_expr(mesh_expr, Q_expr))))
 
     z = zero(eltype(GT.node_coordinates(mesh)))
     z_element = zero(eltype(z))
@@ -347,7 +550,23 @@ function jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr)
     nlnodes = length(first(GT.face_nodes(mesh,Dj)))
     sum_function = JacobianSumCallable{Di,Dj,z_element,nlnodes,false}()
     :(($sum_function)($lnode_to_node_expr, $node_to_x_expr, $lnode_s_expr, $q_expr))
+end
 
+# Jacobian of the D-cell on the given side of the integration d-face, D = d+1, at
+# the face quadrature point `q_expr`. Same data as the legacy
+# physical_map_accessor(ForwardDiff.jacobian, measure, Val(D)) on faces.
+function jacobian_expr(mesh, Q, mesh_expr, Q_expr, location::FaceSideLocation, q_expr)
+    D = num_dims(GT.domain(Q)) + 1
+    cell_expr = :(face_side_cells($(face_side_data_expr(mesh_expr, num_dims(GT.domain(Q)))))[$(location.side), $(location.face)])
+    lnode_to_node_expr = :($(face_nodes_expr(mesh_expr, D))[$cell_expr])
+    node_to_x_expr = node_coordinates_expr(mesh_expr)
+    geometry_space_expr = :(mesh_space($mesh_expr, $(Val(D))))
+    lnode_s_expr = :(reference_tabulator(space_integration_data($(ForwardDiff.gradient), $geometry_space_expr, $Q_expr)))
+    point_expr = table_point_expr(Q, mesh_expr, location, q_expr)
+    z = zero(eltype(GT.node_coordinates(mesh)))
+    nlnodes = length(first(GT.face_nodes(mesh, D)))
+    sum_function = JacobianSumCallable{length(z),D,zero(eltype(z)),nlnodes,false}()
+    :(($sum_function)($lnode_to_node_expr, $node_to_x_expr, $lnode_s_expr, $point_expr))
 end
 
 function physical_map_expr(func, mesh, Q, mesh_expr, Q_expr, f_expr, q_expr; func_expr=func)
@@ -361,9 +580,8 @@ function physical_map_expr(func, mesh, Q, mesh_expr, Q_expr, f_expr, q_expr; fun
     rid = first(face_reference_id(Q))
     functions_expr = :(shape_functions(reference_spaces($mesh_expr, Val($d))[$rid]))
     xi_expr = :(coordinates(reference_quadratures($Q_expr)[$rid])[$q_expr])
-    data_expr = :(mesh_integration_data($mesh_expr, $Q_expr))
-    node_x_expr = :(node_coordinates($data_expr))
-    nodes_expr = :(face_nodes($data_expr)[$f_expr])
+    node_x_expr = node_coordinates_expr(mesh_expr)
+    nodes_expr = :($(face_nodes_expr(mesh_expr, d))[$f_expr])
     :(evaluate_physical_map($func_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi_expr))
 end
 
@@ -372,9 +590,9 @@ function change_of_measure_expr(J, Di, Dj)
     if Di == Dj
         return :(abs(det($J)))
     elseif Di == 3 && Dj == 2
-        return :(norm(cross($J[:,1], $J[:,2]))) # Note: Julia col-major
+        return :(ieee_norm(cross($J[:,1], $J[:,2]))) # Note: Julia col-major
     else
-        return :(sqrt(det(transpose($J)*$J)))
+        return :(ieee_sqrt(det(transpose($J)*$J)))
     end
     # potential optimization for 4x3, but we don't implement this.  
     # elseif M == 4 && N == 3
@@ -396,8 +614,7 @@ function change_of_measure_expr(J, Di, Dj)
 end
 
 function weight_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr) # mesh, quadrature rule (FaceQuadrature), face (the element) id, quadrature point id
-    data_expr = :(mesh_integration_data($mesh_expr, $Q_expr))
-    rw_expr = :(reference_weights($data_expr)[$q_expr])
+    rw_expr = :(reference_weights($(reference_geometry_expr(mesh_expr, Q_expr)))[$q_expr])
 
     dom = GT.domain(Q)
     if is_reference_domain(dom)
@@ -499,6 +716,24 @@ end
 
 @inline jacobian_pinv(J) = pinv(J)
 
+# Inverse (square) or pseudoinverse of a Di x Dj geometry Jacobian. The square
+# expression is shared syntactically by gradients and normals, so CSE reuses it.
+function inverse_jacobian_expr(J_expr, Di, Dj)
+    Di == Dj ? :(adjugate($J_expr) * inv(det($J_expr))) : :(jacobian_pinv($J_expr))
+end
+
+# Outward unit normal of the D-cell on the given side of the integration
+# (D-1)-face. Matches the legacy map_unit_normal(J, n_ref) for square Jacobians.
+function unit_normal_expr(mesh, Q, mesh_expr, Q_expr, location::FaceSideLocation, q_expr)
+    D = num_dims(GT.domain(Q)) + 1
+    J_expr = jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr)
+    lface_expr = :(face_side_lfaces($(face_side_data_expr(mesh_expr, num_dims(GT.domain(Q)))))[$(location.side), $(location.face)])
+    n_expr = :(reference_normals(reference_normal_data($mesh_expr, $(Val(D))))[$lface_expr])
+    Di = num_ambient_dims(mesh)
+    Di == D || return :(map_unit_normal($J_expr, $n_expr))
+    :(unit_vector(transpose($(inverse_jacobian_expr(J_expr, Di, D))) * $n_expr))
+end
+
 # TODO: unroll modif, determinant, transpose, adjugate ... later
 function modif_expr(func::typeof(ForwardDiff.gradient), v_expr, invJ_expr)
     :(transpose($invJ_expr) * $v_expr)
@@ -576,55 +811,55 @@ function shape_function_expr(V, mesh_expr, V_expr, f_expr, i_expr)
     :(physical_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr))
 end
 
-# tabulate function (can be gradient, value, etc.), space, quadrature rule, face id, quadrature point id, dof id
-# f_expr indexes mesh faces directly, following the convention in jacobian_expr.
-function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, f_expr, q_expr, i_expr) 
-    is_tabulated = func === value || func === ForwardDiff.gradient || func === ForwardDiff.jacobian
-    space_data_expr = :(space_integration_data($func, $V_expr, $Q_expr))
-    v_expr = :(reference_tabulator($space_data_expr)[$i_expr, $q_expr])
+shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, f_expr, q_expr, i_expr) =
+    shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, FaceLocation(f_expr), q_expr, i_expr)
 
+# Tabulated `func` (value, gradient, jacobian, ...) of shape function `i_expr` of V at
+# quadrature point `q_expr`. FaceLocation: V lives on the integration faces (interior
+# integrals). FaceSideLocation: V lives on the D-cells around the integration
+# (D-1)-faces and is traced on the given side (boundary and skeleton integrals).
+# Face IDs are mesh face IDs, following the convention in jacobian_expr.
+function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
+        location::IntegrationLocation, q_expr, i_expr)
+    point_expr = table_point_expr(Q, mesh_expr, location, q_expr)
+    space_data_expr = :(space_integration_data($func, $V_expr, $Q_expr))
+    v_expr = :(reference_tabulator($space_data_expr)[$i_expr, $point_expr])
     if is_reference_domain(GT.domain(V)) || func === value
         return v_expr
     end
-
-    if !is_tabulated
-        num_ambient_dims(mesh) == num_dims(GT.domain(V)) ||
-            throw(ArgumentError("General physical shape evaluation requires full-dimensional geometry."))
-        # TODO: optimize affine geometry, Phi_e(xi) = A_e * xi + b_e, using
-        # s_e(x) = s_ref(A_e^(-1) * (x - b_e)). In particular,
-        # grad_x = A_e^(-T) * grad_xi and H_x = A_e^(-T) * H_xi * A_e^(-1).
-        # General physical evaluation on curved geometry is not implemented.
-        d = num_dims(GT.domain(V))
-        rid = first(face_reference_id(Q))
-        xi0 = zero(eltype(coordinates(reference_quadratures(Q)[rid])))
-        # Callable reference shapes are not stored in the current integration data.
-        shape_expr = :(shape_functions(reference_spaces($V_expr)[$rid])[$i_expr])
-        geometry_functions_expr = :(shape_functions(reference_spaces($mesh_expr, Val($d))[$rid]))
-        mesh_data_expr = :(mesh_integration_data($mesh_expr, $Q_expr))
-        node_x_expr = :(node_coordinates($mesh_data_expr))
-        nodes_expr = :(face_nodes($mesh_data_expr)[$f_expr])
-        geometry_space_expr = :(mesh_space($mesh_expr, Val($d)))
-        geometry_data_expr = :(space_integration_data(value, $geometry_space_expr, $Q_expr))
-        geometry_values_expr = :(reference_tabulator($geometry_data_expr))
-        return :(evaluate_physical_shape($func, $shape_expr, $geometry_functions_expr,
-            $node_x_expr, $nodes_expr, $geometry_values_expr, $q_expr, $xi0))
+    if !is_tabulated_function(func)
+        return untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, location, q_expr, i_expr)
     end
-
-    J_expr = jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr)
-    z = zero(eltype(GT.node_coordinates(mesh)))
-    d = num_dims(GT.domain(V))
-    Di = length(z)
-    Dj = d
-
-
+    J_expr = jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr)
     # TODO: (can we process external functions on GPUs?)
-
-    invJ_expr = if Di == Dj # inv(J) = adj(J)/det(J) for square matrices
-        :(adjugate($J_expr) * inv(det($J_expr)))
-    else
-        :(jacobian_pinv($J_expr))
-    end
-
+    invJ_expr = inverse_jacobian_expr(J_expr, num_ambient_dims(mesh), num_dims(GT.domain(V)))
     modif_expr(func, v_expr, invJ_expr)
+end
 
+function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
+        location::FaceLocation, q_expr, i_expr)
+    num_ambient_dims(mesh) == num_dims(GT.domain(V)) ||
+        throw(ArgumentError("General physical shape evaluation requires full-dimensional geometry."))
+    # TODO: optimize affine geometry, Phi_e(xi) = A_e * xi + b_e, using
+    # s_e(x) = s_ref(A_e^(-1) * (x - b_e)). In particular,
+    # grad_x = A_e^(-T) * grad_xi and H_x = A_e^(-T) * H_xi * A_e^(-1).
+    # General physical evaluation on curved geometry is not implemented.
+    d = num_dims(GT.domain(V))
+    rid = first(face_reference_id(Q))
+    xi0 = zero(eltype(coordinates(reference_quadratures(Q)[rid])))
+    # Callable reference shapes are not stored in the current integration data.
+    shape_expr = :(shape_functions(reference_spaces($V_expr)[$rid])[$i_expr])
+    geometry_functions_expr = :(shape_functions(reference_spaces($mesh_expr, Val($d))[$rid]))
+    node_x_expr = node_coordinates_expr(mesh_expr)
+    nodes_expr = :($(face_nodes_expr(mesh_expr, d))[$(location.face)])
+    geometry_space_expr = :(mesh_space($mesh_expr, Val($d)))
+    geometry_data_expr = :(space_integration_data(value, $geometry_space_expr, $Q_expr))
+    geometry_values_expr = :(reference_tabulator($geometry_data_expr))
+    :(evaluate_physical_shape($func, $shape_expr, $geometry_functions_expr,
+        $node_x_expr, $nodes_expr, $geometry_values_expr, $q_expr, $xi0))
+end
+
+function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
+        location::FaceSideLocation, q_expr, i_expr)
+    throw(ArgumentError("Physical traces support value, gradient, and jacobian shape functions"))
 end
