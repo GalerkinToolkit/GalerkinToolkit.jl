@@ -93,4 +93,20 @@ update_bytes(A,cache) = @allocated GT.update_matrix!(A,cache;parameters=())
     end
 end
 
+@testset "Face-constant fields are per-face values" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,2);simplexify=false)
+    Γ = GT.boundary(mesh)
+    dΓ = GT.measure(Γ,2)
+    h = GT.face_diameter_field(Γ)
+    # At an integration point the field is the value of the integration face: it
+    # depends on neither the point nor a separate face lookup.
+    x = GT.coordinate_quantity(dΓ)
+    term = GT.optimize(GT.term(h(x),GT.QuantityOptions(Γ,GT.index(Val(0)))))
+    @test term isa GT.FaceValueTerm
+    # On segments the face diameter is the face length, so ∫_Γ h = Σ_f h_f^2.
+    @test sum(GT.∫(x->h(x),dΓ)) ≈ sum(abs2,GT.face_diameter(Γ))
+    # Used as a function (here differentiated), the field is constant on each face.
+    @test sum(GT.∫(x->norm(ForwardDiff.gradient(h,x)),dΓ)) == 0
+end
+
 end # module

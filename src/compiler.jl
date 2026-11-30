@@ -525,6 +525,54 @@ function expression(term::WeightTerm)
     weight_expr(mesh,Q,mesh_expr,quadrature,mesh_face,point)
 end
 
+# Value of a face-constant field at any point of its face (see face_constant_field).
+struct FaceConstantFunction{T} <: Function
+    value::T
+end
+(f::FaceConstantFunction)(x) = f.value
+
+# A field that is constant on each d-face: data[mesh face] on the integration domain.
+# Dependencies: (mesh-wide data, domain, domain face).
+struct FaceConstantTerm <: AbstractTerm
+    dependencies
+end
+
+dependencies(term::FaceConstantTerm) = term.dependencies
+replace_dependencies(term::FaceConstantTerm,dependencies) = FaceConstantTerm(dependencies)
+
+function prototype(term::FaceConstantTerm)
+    data = prototype(first(dependencies(term)))
+    FaceConstantFunction(zero(eltype(data)))
+end
+
+# Generic use of the field as a function (e.g. differentiated or composed).
+function expression(term::FaceConstantTerm)
+    (data,domain,face) = map(expression,dependencies(term))
+    :(FaceConstantFunction($data[GT.faces($domain)[$face]]))
+end
+
+# The field evaluated at an integration point: the value of the integration face. It is
+# indexed with the same mesh face expression as the geometry (integration_face_expr), so
+# a kernel loads the face ID once, and it does not depend on the point, so it is computed
+# once per face. Dependencies: (mesh-wide data, quadrature, domain face).
+struct FaceValueTerm <: AbstractTerm
+    dependencies
+end
+
+dependencies(term::FaceValueTerm) = term.dependencies
+replace_dependencies(term::FaceValueTerm,dependencies) = FaceValueTerm(dependencies)
+prototype(term::FaceValueTerm) = zero(eltype(prototype(first(dependencies(term)))))
+
+function expression(term::FaceValueTerm)
+    (data,quadrature,face) = map(expression,dependencies(term))
+    :($data[$(integration_face_expr(quadrature,face))])
+end
+
+function optimize_CallTerm(callee::FaceConstantTerm,coords::CoordinateTerm)
+    (quadrature,face,point) = map(optimize,dependencies(coords))
+    FaceValueTerm((optimize(first(dependencies(callee))),quadrature,face))
+end
+
 function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
     quantity() do opts
         space_domain = GT.domain(space)

@@ -180,6 +180,10 @@ end
     nodes = device_arrays(CuVector{SVector{8,Int32}})
     @test length(coordinates) == 2 && coordinates[1] === coordinates[2]
     @test length(nodes) == 2 && nodes[1] === nodes[2]
+    # Entry-major position tables: a warp's position loads (one element per thread) coalesce.
+    positions = [GT.element_csc_single_domain_cache(GT.element_csc_matrix_storage(loop.argument.allocation)).positions
+        for loop in cache.loops]
+    @test all(p -> p isa Transpose,positions)
     GT.update_matrix!(A,cache;parameters=())
     @test SparseMatrixCSC(A) ≈ expected rtol=2e-11 atol=1e-12
 end

@@ -34,7 +34,9 @@ end
 function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
     GT.is_element_csc_allocation(allocation.allocation) || throw(ArgumentError(
         "CUDA matrix assembly currently requires element_csc_assembly()"))
-    Adapt.adapt(CuArray,GT.to_layout(allocation,GT.ElementMajorLayout()))
+    # One thread per element reads entry e of its element: the entry-major layout keeps
+    # consecutive elements of an entry contiguous, so a warp's position loads coalesce.
+    Adapt.adapt(CuArray,GT.to_layout(allocation,GT.EntryMajorLayout()))
 end
 
 struct CUDAAssemblyRunner{K,D,A}

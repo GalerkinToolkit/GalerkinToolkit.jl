@@ -57,6 +57,8 @@ end
 
 @inline is_piecewise(a::AnalyticalField) = a.location !== nothing
 
+# data[i] on the i-th face of dom, stored per mesh face (zero on the other d-faces).
+# Evaluated at an integration point it is the value of the integration face (FaceValueTerm).
 function face_constant_field(data,dom::AbstractDomain)
     mesh = GT.mesh(dom)
     d = num_dims(dom)
@@ -64,9 +66,13 @@ function face_constant_field(data,dom::AbstractDomain)
     T = eltype(data)
     mesh_data = zeros(T,nfaces)
     mesh_data[GT.faces(dom)] = data
-    q = face_quantity(mesh_data,mesh,d)
-    q2 = call(a->(x->a),q)
-    Field(q2,dom)
+    q = quantity() do opts
+        domain = GT.domain(opts)
+        @assert num_dims(domain) == d
+        face = leaf_term(domain_face_index(GT.index(opts)))
+        FaceConstantTerm((leaf_term(mesh_data),leaf_term(domain),face))
+    end
+    Field(q,dom)
 end
 
 function piecewise_field(fields::AbstractField...)
