@@ -5,6 +5,7 @@ import PartitionedSolvers as PS
 using LinearAlgebra
 import ForwardDiff
 import StaticArrays
+using Test
 
 mesh = GT.with_gmsh() do gmsh
     lc = 1.0
@@ -60,6 +61,6 @@ p = GT.PartitionedSolvers_linear_problem(T,V,a,l)
 s = PS.solve(p)
 uh = GT.solution_field(V,s)
 int = GT.∫( x -> (u(x)-uh(x))^2, dΩ)
-@assert sqrt(sum(int)) < 1.0e-9
+@test sqrt(sum(int)) < 1.0e-9
 
 end #module
