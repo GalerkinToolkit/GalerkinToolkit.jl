@@ -2,6 +2,7 @@ module DGAssemblyTests
 
 using Test
 using LinearAlgebra
+using StaticArrays
 import ForwardDiff
 import GalerkinToolkit as GT
 
@@ -107,6 +108,57 @@ end
     @test sum(GT.∫(x->h(x),dΓ)) ≈ sum(abs2,GT.face_diameter(Γ))
     # Used as a function (here differentiated), the field is constant on each face.
     @test sum(GT.∫(x->norm(ForwardDiff.gradient(h,x)),dΓ)) == 0
+end
+
+# Σ_face Σ_point w*f(face,point) with the legacy accessors.
+function accessor_sum(f,measure)
+    weights = GT.weight_accessor(measure)
+    npoints = GT.num_points_accessor(measure)
+    sum(1:GT.num_faces(GT.domain(measure))) do face
+        sum(point -> weights(face)(point)*f(face,point),1:npoints(face))
+    end
+end
+
+@testset "Unit normals on reference domains and manifolds" begin
+    c = SVector(1.0,2.0,3.0)
+    cq = GT.uniform_quantity(c)
+    # Reference domains: the reference normal of the cell's local face, not the mapped one.
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    mesh = GT.replace_node_coordinates(mesh,map(GT.node_coordinates(mesh)) do x
+        x + 0.05*sin(π*x[1])*sin(π*x[2])*ones(typeof(x))
+    end)
+    n = GT.unit_normal(mesh,2)
+    dΓref = GT.measure(GT.boundary(mesh;is_reference_domain=true),2)
+    nref = GT.unit_normal_accessor(dΓref)
+    expected = accessor_sum((f,q)->(c⋅nref(f))^2,dΓref)
+    @test sum(GT.∫(p->(cq⋅n(p))^2,dΓref)) ≈ expected
+    nmapped = GT.unit_normal_accessor(GT.measure(GT.boundary(mesh),2))
+    @test !(accessor_sum((f,q)->(c⋅nmapped(f)(q))^2,dΓref) ≈ expected) # the warp matters
+    GT.group_interior_faces!(mesh;group_name="__INTERIOR_FACES__")
+    dΛref = GT.measure(GT.skeleton(mesh;is_reference_domain=true,group_names=["__INTERIOR_FACES__"]),2)
+    nΛref = GT.unit_normal_accessor(dΛref)
+    @test sum(GT.∫(p->(cq⋅n[1](p))^2+2*(cq⋅n[2](p))^3,dΛref)) ≈
+        accessor_sum((f,q)->(c⋅nΛref(f,1))^2+2*(c⋅nΛref(f,2))^3,dΛref)
+    # Manifold: a curved surface in 3D (2-cells, ambient dimension 3). The normals of its
+    # edges are 3-vectors in the tangent plane, from the pseudoinverse of the cell Jacobian.
+    surface = GT.cartesian_mesh((0,1,0,1),(3,2);simplexify=false)
+    surface = GT.replace_node_coordinates(surface,map(GT.node_coordinates(surface)) do x
+        SVector(x[1],x[2],0.3*x[1]*x[2]+0.2*x[1]^2)
+    end)
+    ns = GT.unit_normal(surface,1)
+    dΓs = GT.measure(GT.boundary(surface),2)
+    nΓs = GT.unit_normal_accessor(dΓs)
+    @test sum(GT.∫(x->(cq⋅ns(x))^2,dΓs)) ≈ accessor_sum((f,q)->(c⋅nΓs(f)(q))^2,dΓs)
+    @test sum(GT.∫(x->norm(ns(x)),dΓs)) ≈ sum(GT.∫(x->1.0,dΓs))
+    GT.group_interior_faces!(surface;group_name="__INTERIOR_FACES__")
+    dΛs = GT.measure(GT.skeleton(surface;group_names=["__INTERIOR_FACES__"]),2)
+    nΛs = GT.unit_normal_accessor(dΛs)
+    @test sum(GT.∫(x->(cq⋅ns[1](x))^2+2*(cq⋅ns[2](x))^3,dΛs)) ≈
+        accessor_sum((f,q)->(c⋅nΛs(f,1)(q))^2+2*(c⋅nΛs(f,2)(q))^3,dΛs)
+    # Assembly: Lagrange shape functions sum to one, so sum(A) = ∫_Γ c⋅n.
+    V = GT.lagrange_space(GT.interior(surface),1)
+    A = GT.assemble_matrix((u,v)->GT.∫(x->(cq⋅ns(x))*u(x)*v(x),dΓs),Float64,V,V)
+    @test sum(A) ≈ sum(GT.∫(x->cq⋅ns(x),dΓs))
 end
 
 end # module

@@ -1125,8 +1125,13 @@ end
 #    TabulatedTerm(term.callee,quadrature,point)
 #end
 
+# Reference normals have num_dims(mesh) components, physical ones num_ambient_dims(mesh)
+# (they differ on manifolds), with the coordinate element type.
 function prototype_TabulatedTerm(parent::UnitNormalTerm,quadrature,point)
-    prototype(unit_normal_accessor(quadrature))
+    domain = GT.domain(quadrature)
+    mesh = GT.mesh(domain)
+    n = is_reference_domain(domain) ? num_dims(mesh) : num_ambient_dims(mesh)
+    zero(SVector{n,eltype(eltype(node_coordinates(mesh)))})
 end
 
 #function prototype(term::TabulatedTerm{<:UnitNormalTerm})

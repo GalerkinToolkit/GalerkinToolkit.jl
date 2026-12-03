@@ -7,7 +7,6 @@ const CUDAElementCSCPositions = Union{
     CUDA.CuDeviceArray{<:Integer,2},
     Transpose{<:Integer,<:CUDA.CuDeviceArray{<:Integer,2}},
 }
-const CUDA_SCATTER_BATCH_WIDTH = 32
 
 @inline cuda_index_type(n) = n <= typemax(Int32) ? Int32 : Int
 
@@ -34,12 +33,14 @@ end
 end
 
 # The generated caller supplies the packed shape and lookup width from the host.
+# Plain loops for every block size: one lookup and one atomic per entry. (Grouped lookups
+# raise register pressure, which can worsen the schedule of the whole kernel.)
 @inline function cuda_contribute_element_block_atomic!(malloc,vals,face,base,
         shape::Val{S},::Type{I}) where {S,I}
     base == -1 && return nothing
     alloc = GT.element_csc_matrix_storage(malloc.allocation)
     cache = GT.element_csc_single_domain_cache(alloc)
-    if min(S...) <= GT.MAX_UNROLL_SIZE && size(vals) == S
+    if size(vals) == S
         lookup,offset,stride = cuda_scatter_lookup(cache.positions,face,base,I)
         cuda_scatter_dofs!(alloc.nzval,lookup,vals,offset,stride,shape)
     else
@@ -58,6 +59,8 @@ end
     nothing
 end
 
+# Loops over the compile-time block shape: a dimension up to MAX_UNROLL_SIZE is unrolled,
+# a larger one is a loop with constant bounds.
 @inline @generated function cuda_scatter_dofs!(nzval,lookup,vals,offset,stride,::Val{S}) where S
     rows,cols = S
     index_type = cuda_index_type(prod(S))
@@ -83,52 +86,14 @@ end
     GT.ast_block([loops,GT.ast_leaf(nothing)])
 end
 
+# Runtime block shape (generic entry, or a block smaller than its packed capacity).
 @inline function cuda_scatter_packed!(nzval,positions,vals,face,base,nrows,::Type{I}) where I
     lookup,offset,stride = cuda_scatter_lookup(positions,face,base,I)
-    n = length(vals)
-    if I === Int32 && CUDA_SCATTER_BATCH_WIDTH <= n <= typemax(Int32) && size(vals,1) == nrows
-        cuda_scatter_batches!(nzval,lookup,vals,offset,stride,Int32(n))
-    elseif n <= typemax(Int32)
+    if length(vals) <= typemax(Int32)
         cuda_scatter_atomic!(nzval,lookup,vals,offset,stride,nrows,Int32)
     else
         cuda_scatter_atomic!(nzval,lookup,vals,offset,stride,nrows,Int)
     end
-end
-
-@inline function cuda_scatter_batches!(nzval,lookup,vals,offset,stride,n)
-    width = Int32(CUDA_SCATTER_BATCH_WIDTH)
-    start = Int32(0)
-    while start <= n-width
-        cuda_scatter_batch!(nzval,lookup,vals,offset+start*stride,start,stride,Val(CUDA_SCATTER_BATCH_WIDTH))
-        start += width
-    end
-    cuda_scatter_tail!(nzval,lookup,vals,offset,stride,start,n)
-end
-
-@inline function cuda_scatter_tail!(nzval,lookup,vals,offset,stride,start,n)
-    @inbounds while start < n
-        slot = lookup[offset + start*stride + Int32(1)]
-        start += Int32(1)
-        if slot != 0
-            GT.Atomix.@atomic :monotonic nzval[slot] += vals[Int(start)]
-        end
-    end
-    nothing
-end
-
-@inline function cuda_scatter_batch!(nzval,lookup,vals,offset,start,stride,::Val{B}) where B
-    # Materialize this batch before the slot checks so the compiler can group its loads.
-    entries = GT.SVector{B}(ntuple(j -> (@inbounds vals[Int(start+Int32(j))]),Val(B)))
-    ntuple(Val(B)) do j
-        @inbounds begin
-            slot = lookup[offset + (Int32(j)-Int32(1))*stride + Int32(1)]
-            if slot != 0
-                GT.Atomix.@atomic :monotonic nzval[slot] += entries[j]
-            end
-        end
-        nothing
-    end
-    nothing
 end
 
 @inline function cuda_scatter_atomic!(nzval,lookup,vals,offset::I,stride::I,nrows,::Type{J}) where {I,J}

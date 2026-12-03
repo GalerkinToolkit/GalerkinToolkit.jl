@@ -245,4 +245,26 @@ end
     end
 end
 
+@testset "Generated CUDA normals on a surface in 3D" begin
+    # 2-cells with 3D coordinates: edge normals come from the pseudoinverse of the cell
+    # Jacobian and stay correctly rounded under the default fast math (ieee_norm).
+    surface = GT.cartesian_mesh((0,1,0,1),(3,2);simplexify=false)
+    surface = GT.replace_node_coordinates(surface,map(GT.node_coordinates(surface)) do x
+        SVector(x[1],x[2],0.3*x[1]*x[2]+0.2*x[1]^2)
+    end)
+    c = GT.uniform_quantity(SVector(1.0,2.0,3.0))
+    n = GT.unit_normal(surface,1)
+    dΓ = GT.measure(GT.boundary(surface),2)
+    GT.group_interior_faces!(surface;group_name="__INTERIOR_FACES__")
+    dΛ = GT.measure(GT.skeleton(surface;group_names=["__INTERIOR_FACES__"]),2)
+    V = GT.lagrange_space(GT.interior(surface),1;continuous=Val(false))
+    jump(u,x) = u[2](x)*n[2](x) + u[1](x)*n[1](x)
+    a = (u,v) -> GT.∫(x->(c⋅n(x))*u(x)*v(x),dΓ) + GT.∫(x->jump(v,x)⋅jump(u,x),dΛ)
+    expected = GT.assemble_matrix(a,Float64,V,V)
+    A,cache = GT.assemble_matrix(a,Float64,V,V;execution=GT.CUDAExecution(),reuse=Val(true))
+    @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
+    GT.update_matrix!(A,cache;parameters=())
+    @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
+end
+
 end # module

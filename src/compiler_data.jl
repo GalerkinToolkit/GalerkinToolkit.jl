@@ -723,14 +723,17 @@ function inverse_jacobian_expr(J_expr, Di, Dj)
 end
 
 # Outward unit normal of the D-cell on the given side of the integration
-# (D-1)-face. Matches the legacy map_unit_normal(J, n_ref) for square Jacobians.
+# (D-1)-face. On a reference domain it is the reference normal of the cell's local
+# face (as unit_normal_accessor_reference). On a physical domain the reference normal
+# is mapped with the inverse Jacobian, or its pseudoinverse on manifolds (Di > D), as
+# the legacy map_unit_normal(J, n_ref), and normalized with ieee_norm.
 function unit_normal_expr(mesh, Q, mesh_expr, Q_expr, location::FaceSideLocation, q_expr)
     D = num_dims(GT.domain(Q)) + 1
-    J_expr = jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr)
     lface_expr = :(face_side_lfaces($(face_side_data_expr(mesh_expr, num_dims(GT.domain(Q)))))[$(location.side), $(location.face)])
     n_expr = :(reference_normals(reference_normal_data($mesh_expr, $(Val(D))))[$lface_expr])
+    is_reference_domain(GT.domain(Q)) && return n_expr
+    J_expr = jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr)
     Di = num_ambient_dims(mesh)
-    Di == D || return :(map_unit_normal($J_expr, $n_expr))
     :(unit_vector(transpose($(inverse_jacobian_expr(J_expr, Di, D))) * $n_expr))
 end
 
