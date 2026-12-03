@@ -1344,9 +1344,10 @@ function bindings(term::MatrixAssemblyTerm)
     index = term.index
     face = domain_face_index(index)
     point = point_index(index)
-    field_trial, field_test = field_index(index,1), field_index(index,2)
-    face_around_trial, face_around_test = face_around_index(index,1), face_around_index(index,2)
-    dof_trial, dof_test = dof_index(index,1), dof_index(index,2)
+    # assemble_matrix creates the test argument on axis 1 and the trial argument on axis 2.
+    field_test, field_trial = field_index(index,1), field_index(index,2)
+    face_around_test, face_around_trial = face_around_index(index,1), face_around_index(index,2)
+    dof_test, dof_trial = dof_index(index,1), dof_index(index,2)
     (term.alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,dof_trial,dof_test)
 end
 

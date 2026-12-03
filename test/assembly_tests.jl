@@ -733,6 +733,50 @@ PS.matrix(p) |> display
 #x1 = GT.free_values(ut1(tini))
 #PS.update(p,solution=(tini,x0,x1))
 
+# Matrices have test DOFs as rows and trial DOFs as columns: A[i,j] = a(φj,ψi).
+@testset "Matrix orientation of non-symmetric and rectangular forms" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,3))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,4)
+    ∇ = ForwardDiff.gradient
+    jac = ForwardDiff.jacobian
+    div(u,x) = tr(jac(u,x))
 
+    # Single field: the trial derivative annihilates constants (A*1 = 0), the test one does not.
+    V = GT.lagrange_space(Ω,1)
+    a(u,v) = ∫(x->v(x)*∇(u,x)[1],dΩ)
+    A = GT.assemble_matrix(a,Float64,V,V)
+    @test norm(A*ones(size(A,2))) < 1e-12
+    @test norm(transpose(A)*ones(size(A,1))) > 0.1
+
+    # Rectangular: trial vector Q2, test Q1. For u = (x1,0), div u = 1, so B*u = ∫ q.
+    V2 = GT.lagrange_space(Ω,2;tensor_size=Val((2,)))
+    Q = GT.lagrange_space(Ω,1)
+    b(u,q) = ∫(x->q(x)*div(u,x),dΩ)
+    B = GT.assemble_matrix(b,Float64,V2,Q)
+    @test size(B) == (length(GT.free_dofs(Q)),length(GT.free_dofs(V2)))
+    uh = GT.zero_field(Float64,V2)
+    GT.interpolate!(GT.analytical_field(x->GT.SVector(x[1],0.0),Ω),uh)
+    @test B*GT.free_values(uh) ≈ GT.assemble_vector(q->∫(x->q(x),dΩ),Float64,Q)
+
+    # Multi-field Stokes (Q2^2 x Q1) with a divergence source: the interpolant of the exact
+    # solution (in the discrete space) satisfies the discrete system.
+    u = GT.analytical_field(x->GT.SVector(x[1]^2+2*x[2]^2,-x[2]^2),Ω)
+    p = GT.analytical_field(x->x[1]+3*x[2],Ω)
+    f = GT.analytical_field(x->GT.SVector(-6.0+1.0,2.0+3.0),Ω)
+    g = GT.analytical_field(x->2*x[1]-2*x[2],Ω)
+    Γ = GT.boundary(mesh)
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)),dirichlet_boundary=Γ)
+    Q = GT.lagrange_space(Ω,1;dirichlet_boundary=GT.last_dof())
+    VxQ = V × Q
+    as((u,p),(v,q)) = ∫(x->jac(v,x)⋅jac(u,x)-div(v,x)*p(x)+q(x)*div(u,x),dΩ)
+    ls((v,q)) = ∫(x->v(x)⋅f(x)+q(x)*g(x),dΩ)
+    A,Ad,bs = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(as,ls,Float64,VxQ,VxQ)
+    wh = GT.zero_field(Float64,VxQ)
+    GT.interpolate!(u,GT.field(wh,1))
+    GT.interpolate!(p,GT.field(wh,2))
+    r = bs - A*collect(GT.free_values(wh)) - Ad*collect(GT.dirichlet_values(wh))
+    @test norm(r) < 1e-12*norm(bs)
+end
 
 end # module
