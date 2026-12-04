@@ -87,9 +87,28 @@ function (runner::CUDAAssemblyRunner)(parameters::Tuple)
     # Keep even the final grid-stride increment representable in the index type.
     index_type = blocks <= div(typemax(Int32)-runner.nelements,threads) ? Int32 : Int
     options = CUDAAssemblyCompilerOptions(runner.execution.opt_level,runner.execution.fastmath)
-    @cuda threads=threads blocks=blocks name=options cuda_assembly_kernel!(
-        runner.kernel,runner.argument,runner.data,parameters,index_type(runner.nelements))
+    nelements = index_type(runner.nelements)
+    kernel = @cuda launch=false name=options cuda_assembly_kernel!(
+        runner.kernel,runner.argument,runner.data,parameters,nelements)
+    try
+        kernel(runner.kernel,runner.argument,runner.data,parameters,nelements;threads,blocks)
+    catch error
+        error isa CUDA.OutOfGPUMemoryError || rethrow()
+        throw(cuda_local_memory_error(kernel))
+    end
     nothing
+end
+
+# One thread assembles one element, with its element matrices in thread-local memory.
+# The driver reserves that memory for every thread the GPU can keep resident, so the
+# launch fails for large element matrices (e.g. Stokes Q3-Q2 on hexahedra) even when
+# little device memory is in use.
+function cuda_local_memory_error(kernel)
+    local_bytes = CUDA.memory(kernel).local
+    ArgumentError("The generated CUDA assembly kernel needs $(cld(local_bytes,1024)) KiB of " *
+        "thread-local memory (element matrices and per-DOF workspaces of one element), more " *
+        "than the GPU can reserve for all its resident threads. Use lower polynomial orders " *
+        "or fewer fields, or assemble on the CPU (SerialExecution or CPUThreadedExecution).")
 end
 
 function GT.validate_matrix_parameters(::GT.CUDAExecution,parameters)

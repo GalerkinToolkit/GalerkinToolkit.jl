@@ -592,4 +592,31 @@ end
     @test map(J->J[1,:],jacobians) == GT.tabulator(scalar)(ForwardDiff.gradient,x)
     @test all(J->iszero(J[2:3,:]),jacobians)
 end
+
+# :P on n-cubes and order 0 have no nodes to share between cells: such spaces are
+# discontinuous by default and reject an explicit continuous=true.
+@testset "Continuity of non-conforming Lagrange spaces" begin
+    hexes = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2))
+    tets = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=true)
+    Ωh,Ωt = GT.interior(hexes),GT.interior(tets)
+    ncells = GT.num_faces(Ωh)
+    P1 = GT.lagrange_space(Ωh,1;space_type=:P)
+    @test GT.continuous(P1) == false
+    @test length(GT.free_dofs(P1)) == 4*ncells
+    @test length(GT.free_dofs(GT.lagrange_space(Ωh,1;space_type=:P,continuous=false))) == 4*ncells
+    @test_throws ArgumentError GT.lagrange_space(Ωh,1;space_type=:P,continuous=true)
+    @test_throws ArgumentError GT.lagrange_space(Ωh,1;space_type=Val(:P),continuous=Val(true))
+    # The pressure space of a Q2-P1disc Stokes pair, as in the multi-field interface.
+    Q = GT.lagrange_space(Ωh,1;space_type=:P,dirichlet_boundary=GT.last_dof())
+    @test length(GT.free_dofs(Q)) == 4*ncells-1
+    @test GT.continuous(GT.lagrange_space(Ωh,0)) == false
+    @test_throws ArgumentError GT.lagrange_space(Ωh,0;continuous=true)
+    # Conforming spaces stay continuous by default.
+    @test GT.continuous(GT.lagrange_space(Ωh,1)) == true
+    @test length(GT.free_dofs(GT.lagrange_space(Ωh,1))) == 27
+    @test GT.continuous(GT.lagrange_space(Ωt,1)) == true
+    @test length(GT.free_dofs(GT.lagrange_space(Ωt,1;continuous=true))) == 27
+    @test GT.continuous(GT.lagrange_space(Ωh,2;continuous=false)) == false
+    @test_throws ArgumentError GT.lagrange_space(Ωh,1;continuous=:yes)
+end
 end # module

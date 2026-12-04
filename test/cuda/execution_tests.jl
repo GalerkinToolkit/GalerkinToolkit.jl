@@ -267,4 +267,41 @@ end
     @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-11
 end
 
+# Multi-field (Taylor-Hood Stokes) up to the largest element blocks this one-thread-per-element
+# version launches; hexahedral Q3-Q2 needs ~390 KiB of thread-local memory and is tested on
+# the CPU (test/stokes_tests.jl).
+@noinline cuda_noop_kernel() = nothing
+@testset "Generated CUDA multi-field (Stokes) assembly" begin
+    function stokes(D,simplexify,k;dirichlet)
+        mesh = GT.cartesian_mesh(D == 2 ? (0,1,0,1) : (0,1,0,1,0,1),ntuple(_->2,D);simplexify)
+        Ω = GT.interior(mesh)
+        dΩ = GT.measure(Ω,2k)
+        V = dirichlet ? GT.lagrange_space(Ω,k;tensor_size=Val((D,)),dirichlet_boundary=GT.boundary(mesh)) :
+            GT.lagrange_space(Ω,k;tensor_size=Val((D,)))
+        # Pressure pinned at the corner (1,...,1), as in the FEniCSx reference.
+        corner = GT.domain(mesh,0;group_names=["0-face-$(2^D)"])
+        Q = dirichlet ? GT.lagrange_space(Ω,k-1;dirichlet_boundary=corner) : GT.lagrange_space(Ω,k-1)
+        ∇ = ForwardDiff.jacobian
+        div(u,x) = tr(∇(u,x))
+        a = ((u,p),(v,q)) -> GT.∫(x->∇(v,x)⋅∇(u,x)-div(v,x)*p(x)+q(x)*div(u,x),dΩ)
+        a,V × Q
+    end
+    for (D,simplexify,k,dirichlet,fastmath) in ((3,false,2,false,true),(3,false,2,true,true),
+            (3,true,3,false,false),(2,false,3,true,true))
+        a,X = stokes(D,simplexify,k;dirichlet)
+        expected = GT.assemble_matrix(a,Float64,X,X)
+        A,cache = GT.assemble_matrix(a,Float64,X,X;execution=GT.CUDAExecution(;fastmath),reuse=Val(true))
+        host = SparseMatrixCSC(A)
+        @test host.colptr == expected.colptr && host.rowval == expected.rowval
+        @test host ≈ expected rtol=1e-11 atol=1e-12
+        fill!(nonzeros(A),NaN)
+        @test GT.update_matrix!(A,cache;parameters=()) === A
+        @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-12
+    end
+    kernel = @cuda launch=false cuda_noop_kernel()
+    error = Ext.cuda_local_memory_error(kernel)
+    @test error isa ArgumentError
+    @test occursin("thread-local memory",error.msg) && occursin("CPUThreadedExecution",error.msg)
+end
+
 end # module

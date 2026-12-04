@@ -1691,7 +1691,7 @@ function simplexify(ref_face::LagrangeFaceSpace)
 end
 
 function lagrange_space(domain::AbstractDomain,order;
-    continuous = Val(true),
+    continuous = Val(:default),
     dirichlet_boundary=nothing,
     space_type = Val(:default),
     major = Val(:component),
@@ -1700,6 +1700,7 @@ function lagrange_space(domain::AbstractDomain,order;
     setup = Val(true),
     )
 
+    continuous = lagrange_continuity(domain,order,val_parameter(space_type),val_parameter(continuous))
     space = lagrange_mesh_space(;
                         domain,
                         order,
@@ -1715,6 +1716,27 @@ function lagrange_space(domain::AbstractDomain,order;
     else
         space
     end
+end
+
+# Continuity of a Lagrange space on a mesh domain. Non-conforming reference spaces (order 0,
+# or space_type=:P on n-cubes, whose nodes do not cover the cell boundary) have no nodes to
+# share between cells, so the space is discontinuous: `continuous` defaults to whether all
+# reference spaces are conforming, and `continuous=true` is rejected for the others.
+function lagrange_continuity(domain,order,space_type,continuous)
+    continuous === false && return Val(false)
+    continuous === true || continuous === :default || throw(ArgumentError(
+        "continuous must be true or false, got $(repr(continuous))"))
+    D = num_dims(domain)
+    conforming = D == 0 || all(map(GT.domain,reference_spaces(mesh(domain),D))) do geometry
+        geometry_space_type = space_type === :default ? default_space_type(geometry) : space_type
+        GT.conforming(lagrange_space(geometry,order;space_type=Val(geometry_space_type)))
+    end
+    continuous === :default && return Val(conforming)
+    conforming || throw(ArgumentError(
+        "continuous=true is not possible for this Lagrange space: order $order with " *
+        "space_type=$(repr(space_type)) has no nodes on the cell boundary (order 0, or :P on " *
+        "n-cubes). Omit continuous (it then defaults to false) or pass continuous=false."))
+    Val(true)
 end
 
 function lagrange_mesh_space(;

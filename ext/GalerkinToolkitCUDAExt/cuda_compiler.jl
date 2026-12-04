@@ -266,8 +266,7 @@ end
 # one fused initialization. Device upload happens in generate_assemble_matrices.
 function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
-    GT.num_fields(trial_space) == GT.num_fields(test_space) == 1 ||
-        throw(ArgumentError("CUDA matrix generation currently supports single-field spaces"))
+    # Single- and multi-field spaces: the kernel loops over field pairs like the CPU one.
     # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces.
     D = GT.num_dims(GT.domain(trial_space))
     GT.num_dims(GT.domain(test_space)) == D ||
