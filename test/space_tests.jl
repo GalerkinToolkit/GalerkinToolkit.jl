@@ -547,4 +547,49 @@ uh = GT.rand_field(Float64,V)
 vtk_grid(joinpath(outdir,"Vpdisc"),Ω;plot_params=(;refinement=10)) do plt
     GT.plot!(plt,uh;label="uh")
 end
+
+# Lagrange shape functions are exact nodal bases. The monomial/Vandermonde construction lost
+# 6e-11 (Q3) and 3e-9 (Q4) on the 3D cube.
+@testset "Lagrange shape functions are accurate for high orders" begin
+    cases = (
+        (GT.unit_n_cube(Val(3)),:Q,3), (GT.unit_n_cube(Val(3)),:Q,4), (GT.unit_n_cube(Val(2)),:Q,4),
+        (GT.unit_n_cube(Val(3)),:P,3), (GT.unit_simplex(Val(3)),:P,3), (GT.unit_simplex(Val(3)),:P,4),
+        (GT.unit_simplex(Val(2)),:P,4), (GT.unit_n_cube(Val(1)),:Q,4))
+    for (domain,space_type,order) in cases
+        D = GT.num_dims(domain)
+        fe = GT.lagrange_space(domain,order;space_type)
+        n = GT.num_dofs(fe)
+        x = GT.node_coordinates(fe)
+        @test GT.tabulator(fe)(GT.value,x) ≈ Matrix{Float64}(I,n,n) atol=1e-14
+        points = [SVector{D}(ntuple(d->0.05+0.1*(d-1)+0.07*i,D)) for i in 0:4]
+        values = GT.tabulator(fe)(GT.value,points)
+        gradients = GT.tabulator(fe)(ForwardDiff.gradient,points)
+        for p in eachindex(points)
+            @test sum(values[p,:]) ≈ 1 atol=1e-14
+            @test norm(sum(gradients[p,:])) < 1e-12
+        end
+        # Interpolation reproduces a polynomial of the space.
+        poly = space_type === :Q ? (y->prod(y.^order)+y[1]) : (y->y[1]^order+y[end]*y[1])
+        nodal = map(poly,x)
+        for (p,y) in enumerate(points)
+            @test sum(nodal .* values[p,:]) ≈ poly(y) atol=1e-14
+            @test sum(nodal .* gradients[p,:]) ≈ ForwardDiff.gradient(poly,y) atol=1e-12
+        end
+        @test GT.shape_functions(fe)[2](points[1]) == values[1,2]
+    end
+    # Vector-valued: DOFs are node-major with the tensor components inside each node.
+    fe = GT.lagrange_space(GT.unit_n_cube(Val(3)),3;tensor_size=Val((3,)))
+    scalar = GT.lagrange_space(GT.unit_n_cube(Val(3)),3)
+    y = SVector(0.3,0.6,0.2)
+    shapes,scalar_shapes = GT.shape_functions(fe),GT.shape_functions(scalar)
+    @test length(shapes) == 3*length(scalar_shapes)
+    for node in eachindex(scalar_shapes), component in 1:3
+        e = SVector(ntuple(j->j == component ? 1.0 : 0.0,3))
+        @test shapes[3*(node-1)+component](y) == scalar_shapes[node](y)*e
+    end
+    x = GT.node_coordinates(fe)
+    jacobians = GT.tabulator(fe)(ForwardDiff.jacobian,x)[:,1:3:end]
+    @test map(J->J[1,:],jacobians) == GT.tabulator(scalar)(ForwardDiff.gradient,x)
+    @test all(J->iszero(J[2:3,:]),jacobians)
+end
 end # module

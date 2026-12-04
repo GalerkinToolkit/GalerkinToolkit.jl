@@ -1144,6 +1144,107 @@ contraction(a,b) = sum(map(*,a,b))
 
 value(f,x) = f(x)
 
+# Lagrange shape functions in closed form on the (equispaced) nodes of the space. The generic
+# shape_functions and tabulator invert the Vandermonde matrix of the monomials, which is badly
+# conditioned on n-cubes (cond 1e6 for Q3 and 3e8 for Q4 in 3D) and loses digits.
+# :Q uses products of 1D Lagrange polynomials. :P uses Silvester's formula in barycentric
+# coordinates, also on n-cubes, where the :P nodes are those of the corner simplex.
+struct LagrangeQShapeFunction{D,Tv}
+    exponent::NTuple{D,Int}
+    order_per_dir::NTuple{D,Int}
+end
+
+struct LagrangePShapeFunction{D,Tv}
+    exponent::NTuple{D,Int}
+    order::Int
+end
+
+struct LagrangeTensorShapeFunction{F,E}
+    scalar::F
+    tensor::E
+end
+
+# 1D Lagrange polynomial of node m on the nodes j/k (j = 0:k), as in node_coordinates.
+function lagrange_polynomial_1d(::Type{Tv},k,m,t) where Tv
+    r = one(promote_type(typeof(t),Tv))
+    k == 0 && return r
+    tm = Tv(m/k)
+    for j in 0:k
+        j == m && continue
+        tj = Tv(j/k)
+        r *= (t-tj)/(tm-tj)
+    end
+    r
+end
+
+function (f::LagrangeQShapeFunction{D,Tv})(x) where {D,Tv}
+    r = one(promote_type(eltype(x),Tv))
+    for d in 1:D
+        r *= lagrange_polynomial_1d(Tv,f.order_per_dir[d],f.exponent[d],x[d])
+    end
+    r
+end
+
+# Factor of Silvester's formula for barycentric coordinate λ with multi-index entry a.
+function silvester_factor(::Type{T},k,a,λ) where T
+    r = one(T)
+    for j in 0:(a-1)
+        r *= (k*λ-j)/(j+1)
+    end
+    r
+end
+
+function (f::LagrangePShapeFunction{D,Tv})(x) where {D,Tv}
+    T = promote_type(eltype(x),Tv)
+    k = f.order
+    λ0 = one(T)
+    for d in 1:D
+        λ0 -= x[d]
+    end
+    r = silvester_factor(T,k,k-sum(f.exponent;init=0),λ0)
+    for d in 1:D
+        r *= silvester_factor(T,k,f.exponent[d],x[d])
+    end
+    r
+end
+
+(f::LagrangeTensorShapeFunction)(x) = f.scalar(x)*f.tensor
+
+# Scalar nodal basis in user node order, or nothing for the cases the closed forms do not
+# cover (they fall back to the generic Vandermonde construction).
+function lagrange_scalar_shape_functions(fe::LagrangeFaceSpace)
+    Tv = real_type(options(fe))
+    orders = map(Int,Tuple(order_per_dir(fe)))
+    D = length(orders)
+    exponents = monomial_exponents(fe)
+    lib = if space_type(fe) === :Q
+        map(e->LagrangeQShapeFunction{D,Tv}(map(Int,Tuple(e)),orders),exponents)
+    elseif space_type(fe) === :P && all(==(order(fe)),orders)
+        map(e->LagrangePShapeFunction{D,Tv}(map(Int,Tuple(e)),order(fe)),exponents)
+    else
+        return nothing
+    end
+    user = similar(lib)
+    user[lib_to_user_nodes(fe)] = lib
+    user
+end
+
+function shape_functions(fe::LagrangeFaceSpace)
+    scalar = lagrange_scalar_shape_functions(fe)
+    scalar === nothing && return invoke(shape_functions,Tuple{AbstractSpace},fe)
+    tensor_size(fe) === :scalar && return scalar
+    major(fe) === :component || major(fe) === :node || error("Not Implemented")
+    # Same order as dual_basis: nodes outer, tensor components inner.
+    tb = tensor_basis(fe)
+    reduce(vcat,map(s->map(e->LagrangeTensorShapeFunction(s,e),tb),scalar))
+end
+
+function tabulator(fe::LagrangeFaceSpace)
+    lagrange_scalar_shape_functions(fe) === nothing && return invoke(tabulator,Tuple{AbstractSpace},fe)
+    shapes_t = permutedims(shape_functions(fe))
+    (f,x) -> broadcast(f,shapes_t,x)
+end
+
 function node_dofs(fe::LagrangeFaceSpace)
     Tv = int_type(options(fe))
     nnodes = num_nodes(fe)
