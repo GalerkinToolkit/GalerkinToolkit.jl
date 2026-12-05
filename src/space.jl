@@ -1212,15 +1212,16 @@ end
 
 # Scalar nodal basis in user node order, or nothing for the cases the closed forms do not
 # cover (they fall back to the generic Vandermonde construction).
+# D and Tv come from argument types (not from captured values), so the element type of the
+# result is inferred: code that builds accessors from these bases needs concrete types.
 function lagrange_scalar_shape_functions(fe::LagrangeFaceSpace)
     Tv = real_type(options(fe))
     orders = map(Int,Tuple(order_per_dir(fe)))
-    D = length(orders)
     exponents = monomial_exponents(fe)
     lib = if space_type(fe) === :Q
-        map(e->LagrangeQShapeFunction{D,Tv}(map(Int,Tuple(e)),orders),exponents)
+        lagrange_q_shape_functions(Tv,orders,exponents)
     elseif space_type(fe) === :P && all(==(order(fe)),orders)
-        map(e->LagrangePShapeFunction{D,Tv}(map(Int,Tuple(e)),order(fe)),exponents)
+        lagrange_p_shape_functions(Tv,order(fe),orders,exponents)
     else
         return nothing
     end
@@ -1229,14 +1230,23 @@ function lagrange_scalar_shape_functions(fe::LagrangeFaceSpace)
     user
 end
 
+function lagrange_q_shape_functions(::Type{Tv},orders::NTuple{D,Int},exponents) where {Tv,D}
+    map(e->LagrangeQShapeFunction{D,Tv}(map(Int,Tuple(e)),orders),exponents)
+end
+
+function lagrange_p_shape_functions(::Type{Tv},k,::NTuple{D,Int},exponents) where {Tv,D}
+    map(e->LagrangePShapeFunction{D,Tv}(map(Int,Tuple(e)),Int(k)),exponents)
+end
+
 function shape_functions(fe::LagrangeFaceSpace)
     scalar = lagrange_scalar_shape_functions(fe)
     scalar === nothing && return invoke(shape_functions,Tuple{AbstractSpace},fe)
     tensor_size(fe) === :scalar && return scalar
     major(fe) === :component || major(fe) === :node || error("Not Implemented")
-    # Same order as dual_basis: nodes outer, tensor components inner.
+    # Same order as dual_basis: nodes outer, tensor components inner. (A comprehension, not
+    # reduce(vcat,...), whose element type is computed at run time.)
     tb = tensor_basis(fe)
-    reduce(vcat,map(s->map(e->LagrangeTensorShapeFunction(s,e),tb),scalar))
+    [LagrangeTensorShapeFunction(s,e) for s in scalar for e in tb]
 end
 
 function tabulator(fe::LagrangeFaceSpace)
