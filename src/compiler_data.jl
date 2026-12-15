@@ -254,6 +254,42 @@ end
 
 is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian
 
+# Table of `f` for a tensor-valued Lagrange space arranged as [component, node, point]
+# (C components; `point` as in space_integration_data). Same values as the [dof, point]
+# table of `f`, a reshape (local DOF (node-1)*C + component, see tensor_dof_layout).
+# Assembly loops index it with their component and node loop variables
+# (field_dof_layouts) instead of a DOF computed from them.
+struct TensorDofTable{F,C} end
+
+tensor_dof_table(f,C) = TensorDofTable{typeof(f),C}()
+table_function(::TensorDofTable{F}) where F = F.instance
+is_tabulated_function(::TensorDofTable) = true
+modif_expr(t::TensorDofTable, v_expr, invJ_expr) = modif_expr(table_function(t), v_expr, invJ_expr)
+
+function space_integration_data(t::TensorDofTable{F,C}, V::AbstractSpace, Q::AbstractQuadrature) where {F,C}
+    table = reference_tabulator(space_integration_data(table_function(t), V, Q))
+    SpaceIntegrationData(t, reshape(table, C, div(size(table,1), C), size(table,2)))
+end
+
+# Tabulation of the scalar factor s_node of the shape functions s_node(x) e_c of a tensor-valued
+# Lagrange space (has_lagrange_scalar_basis): the values s_node(x) for `value`, the gradients
+# ∇s_node(x) for `ForwardDiff.jacobian`. Table [node, point].
+struct TensorScalarFactor{F} end
+
+tensor_scalar_factor(f) = TensorScalarFactor{typeof(f)}()
+scalar_factor_operator(::TensorScalarFactor{typeof(value)}) = value
+scalar_factor_operator(::TensorScalarFactor{typeof(ForwardDiff.jacobian)}) = ForwardDiff.gradient
+is_tabulated_function(::TensorScalarFactor) = true
+# The physical gradient of the scalar factor is mapped like a gradient, J⁻ᵀ∇̂s.
+modif_expr(func::TensorScalarFactor, v_expr, invJ_expr) =
+    modif_expr(scalar_factor_operator(func), v_expr, invJ_expr)
+
+function tabulate_shape_functions(f::TensorScalarFactor, reffe, points)
+    scalar = lagrange_scalar_shape_functions(reffe)
+    op = scalar_factor_operator(f)
+    [op(s, x) for s in scalar, x in points]
+end
+
 function tabulate_shape_functions(f, reffe, points)
     if is_tabulated_function(f)
         collect(permutedims(tabulator(reffe)(f, points), (2, 1)))
@@ -826,8 +862,12 @@ function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
         location::IntegrationLocation, q_expr, i_expr)
     point_expr = table_point_expr(Q, mesh_expr, location, q_expr)
     space_data_expr = :(space_integration_data($func, $V_expr, $Q_expr))
-    v_expr = :(reference_tabulator($space_data_expr)[$i_expr, $point_expr])
-    if is_reference_domain(GT.domain(V)) || func === value
+    # A tuple of indices for tables with several shape dimensions (TensorDofTable).
+    i_exprs = i_expr isa Tuple ? i_expr : (i_expr,)
+    v_expr = :(reference_tabulator($space_data_expr)[$(i_exprs...), $point_expr])
+    if is_reference_domain(GT.domain(V)) || func === value ||
+            (func isa TensorDofTable && table_function(func) === value) ||
+            func isa TensorScalarFactor{typeof(value)}
         return v_expr
     end
     if !is_tabulated_function(func)

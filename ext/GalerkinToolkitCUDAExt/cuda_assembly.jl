@@ -49,41 +49,66 @@ end
     nothing
 end
 
-@inline function cuda_scatter_dof!(nzval,lookup,vals,offset::I,stride,entry) where I
+# A unit-stride block is a strided block with row stride 1 and column stride `rows`.
+@inline cuda_scatter_dofs!(nzval,lookup,vals,offset,stride,::Val{S}) where S =
+    cuda_scatter_dofs!(nzval,lookup,vals,offset,stride,Val(S),Val((1,S[1])))
+
+# Component block of a tensor-valued field (see GT.contribute_element_block! with strides):
+# entry (row, col) of vals goes to packed entry base + row*row_stride + col*col_stride.
+@inline function cuda_contribute_element_block_atomic!(malloc,vals,face,base,
+        shape::Val{S},strides::Val{R},::Type{I}) where {S,R,I}
+    alloc = GT.element_csc_matrix_storage(malloc.allocation)
+    cache = GT.element_csc_single_domain_cache(alloc)
+    if size(vals) == S
+        lookup,offset,stride = cuda_scatter_lookup(cache.positions,face,base,I)
+        cuda_scatter_dofs!(alloc.nzval,lookup,vals,offset,stride,shape,strides)
+    else
+        GT.contribute_element_csc_strided_block_atomic!(alloc.nzval,cache.positions,vals,face,base,R)
+    end
+    nothing
+end
+
+# One entry, given its packed entry `entry` and value index `value` (both zero-based; they
+# coincide for unit-stride blocks).
+@inline function cuda_scatter_dof!(nzval,lookup,vals,offset::I,stride,entry,value) where I
     @inbounds begin
         slot = lookup[offset + I(entry)*stride + one(I)]
-        if slot != 0
-            GT.Atomix.@atomic :monotonic nzval[slot] += vals[Int(entry+one(entry))]
+        v = vals[Int(value+one(value))]
+        # Zero values (e.g. structural zeros of tensor-valued fields) need no atomic.
+        if slot != 0 && !iszero(v)
+            GT.Atomix.@atomic :monotonic nzval[slot] += v
         end
     end
     nothing
 end
 
 # Loops over the compile-time block shape: a dimension up to MAX_UNROLL_SIZE is unrolled,
-# a larger one is a loop with constant bounds.
-@inline @generated function cuda_scatter_dofs!(nzval,lookup,vals,offset,stride,::Val{S}) where S
+# a larger one is a loop with constant bounds. The generated bodies are plain Julia
+# expressions (no GT pass reads them), so they are built without the GT.ast_* wrappers.
+function scatter_loop(body,name,n,::Type{T}) where T
+    n <= GT.MAX_UNROLL_SIZE && return Expr(:block,(body(T(i)) for i in 0:n-1)...)
+    i = gensym(name)
+    quote
+        $i = $(zero(T))
+        while $i < $(T(n))
+            $(body(i))
+            $i += $(one(T))
+        end
+    end
+end
+
+@inline @generated function cuda_scatter_dofs!(nzval,lookup,vals,offset,stride,::Val{S},::Val{R}) where {S,R}
     rows,cols = S
-    index_type = cuda_index_type(prod(S))
-    function dof_loop(body,name,n)
-        if n <= GT.MAX_UNROLL_SIZE
-            return GT.ast_block([body(GT.ast_leaf(index_type(i))) for i in 0:n-1])
-        end
-        index = GT.ast_leaf(gensym(name))
-        quote
-            $index = $(zero(index_type))
-            while $index < $(index_type(n))
-                $(body(index))
-                $index += $(one(index_type))
-            end
+    row_stride,col_stride = R
+    T = cuda_index_type(max(prod(S),(rows-1)*row_stride+(cols-1)*col_stride+1))
+    loops = scatter_loop(:col,cols,T) do col
+        scatter_loop(:row,rows,T) do row
+            entry = :($col * $(T(col_stride)) + $row * $(T(row_stride)))
+            value = :($col * $(T(rows)) + $row)
+            :(cuda_scatter_dof!(nzval,lookup,vals,offset,stride,$entry,$value))
         end
     end
-    loops = dof_loop(:col,cols) do col
-        dof_loop(:row,rows) do row
-            entry = :($col * $(index_type(rows)) + $row)
-            GT.ast_call(GT.ast_leaf(:cuda_scatter_dof!),:nzval,:lookup,:vals,:offset,:stride,entry)
-        end
-    end
-    GT.ast_block([loops,GT.ast_leaf(nothing)])
+    Expr(:block,loops,nothing)
 end
 
 # Runtime block shape (generic entry, or a block smaller than its packed capacity).
@@ -106,8 +131,9 @@ end
         row = zero(J)
         while row < rows
             slot = lookup[lookup_col + I(row)*stride + one(I)]
-            if slot != 0
-                GT.Atomix.@atomic :monotonic nzval[slot] += vals[Int(tile_col + row + one(J))]
+            v = vals[Int(tile_col + row + one(J))]
+            if slot != 0 && !iszero(v) # zero values need no atomic, see cuda_scatter_dof!
+                GT.Atomix.@atomic :monotonic nzval[slot] += v
             end
             row += one(J)
         end

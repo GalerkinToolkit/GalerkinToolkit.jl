@@ -193,7 +193,8 @@ end
 function optimize_CallTerm_LeafTerm(value,callee,args...)
     callee2 = optimize(callee)
     args2 = map(optimize,args)
-    CallTerm(callee2,args2)
+    expanded = expand_tensor_call(callee2,args2)
+    expanded === nothing ? CallTerm(callee2,args2) : expanded
 end
 
 struct RefTerm <: AbstractTerm
@@ -347,26 +348,133 @@ function index(arity)
     point = :point
     arg_field = ntuple(i->Symbol("field_$i"),arity)
     arg_face_around = ntuple(i->Symbol("face_around_$i"),arity)
-    arg_dof = ntuple(i->Symbol("dof_$i"),arity)
-    Index(domain_face,point,arg_field,arg_face_around,arg_dof)
+    arg_node = ntuple(i->Symbol("dof_$(i)_node"),arity)
+    arg_component = ntuple(i->Symbol("dof_$(i)_component"),arity)
+    Index(domain_face,point,arg_field,arg_face_around,arg_node,arg_component)
 end
 
 # All indices that get reduces in a form of arity N
 # involving integrals,
-# when using numerical integration to compute the integrals
+# when using numerical integration to compute the integrals.
+# The local DOF of a form argument is the pair (node, component), which the assembly
+# templates loop over (field_dof_layouts): for fields that are not tensor-valued Lagrange
+# fields, the node is the DOF and the component is 1. Code that needs the linear local DOF
+# computes it from the pair (local_dof_expr).
 struct Index{N} <: AbstractTerm
     domain_face_index::Symbol
     point_index::Symbol
     arg_field_index::NTuple{N,Symbol}
     arg_face_around_index::NTuple{N,Symbol}
-    arg_dof_index::NTuple{N,Symbol}
+    arg_node_index::NTuple{N,Symbol}
+    arg_component_index::NTuple{N,Symbol}
 end
 
 domain_face_index(index::Index) = index.domain_face_index
 point_index(index::Index) = index.point_index
 field_index(index::Index,arg) = index.arg_field_index[arg]
 face_around_index(index::Index,arg) = index.arg_face_around_index[arg]
-dof_index(index::Index,arg) = index.arg_dof_index[arg]
+node_index(index::Index,arg) = index.arg_node_index[arg]
+component_index(index::Index,arg) = index.arg_component_index[arg]
+
+# Local DOF layout of a tensor-valued Lagrange field as (C, nnodes) with C > 1 components:
+# local DOF (node-1)*C + component (tensor_dof_layout). Nothing for other fields.
+function field_tensor_layout(field)
+    layout = tensor_dof_layout(field)
+    layout === nothing && return nothing
+    C,nnodes = layout
+    C > 1 && C*nnodes == max_num_reference_dofs(field) ? layout : nothing
+end
+
+# Per field of a space: (C, nnodes), with (1, ndofs) for fields that are not tensor-valued
+# Lagrange fields. The assembly templates loop over the nodes and the components of every
+# field (C = 1: the node is the local DOF) and index the local element arrays, of
+# dimensions (C, nnodes) per field (column-major: the linear index is the local DOF), with
+# these loop variables only.
+function field_dof_layouts(space)
+    map(fields(space)) do field
+        layout = field_tensor_layout(field)
+        layout === nothing ? (1,max_num_reference_dofs(field)) : layout
+    end
+end
+
+has_tensor_dofs(layouts) = any(layout -> first(layout) != 1,layouts)
+
+# Whether one element block per pair of components of tensor-valued fields drops or shares
+# a block (the layout rule of expression(::MatrixAssemblyTerm)), decided on the integrand
+# expression: with literal faces around, fields and components (constant folding), the
+# integrand of a field pair is zero for some but not all of its component pairs, or equal
+# for two of them. A field pair whose component pairs are all zero (e.g. a
+# pressure-pressure pair) does not count. Lifted definitions (ast_lift_blocks) that
+# depend on these indices are substituted first; the others are equal for all pairs.
+function integrand_component_savings(integrand,symbols,layouts_test,layouts_trial,
+        n_faces_around_test,n_faces_around_trial)
+    face_around_test,face_around_trial,field_test,field_trial,component_test,component_trial = symbols
+    indices = Set{Symbol}(symbols)
+    definitions,value = integrand isa Expr && integrand.head === :block ?
+        (integrand.args[1:end-1],integrand.args[end]) : ((),integrand)
+    dependent = Dict{Symbol,Any}()
+    mentions(x) = x isa Symbol ? (x in indices || haskey(dependent,x)) :
+        x isa Expr && x.head !== :quote && any(mentions,x.args)
+    for definition in definitions
+        name,rhs = definition.args
+        mentions(rhs) && (dependent[name] = ast_substitute_symbols(rhs,dependent))
+    end
+    value = ast_substitute_symbols(value,dependent)
+    for f_t in eachindex(layouts_test), f_r in eachindex(layouts_trial)
+        C_t,C_r = first(layouts_test[f_t]),first(layouts_trial[f_r])
+        C_t*C_r > 1 || continue
+        for fa_t in 1:n_faces_around_test[f_t], fa_r in 1:n_faces_around_trial[f_r]
+            pair_values = map(Iterators.product(1:C_t,1:C_r)) do (c_t,c_r)
+                literals = Dict(face_around_test=>fa_t,face_around_trial=>fa_r,field_test=>f_t,
+                    field_trial=>f_r,component_test=>c_t,component_trial=>c_r)
+                ast_constant_folding(ast_substitute_symbols(value,literals))
+            end
+            nonzero = filter(v -> !ast_is_zero(v),vec(pair_values))
+            isempty(nonzero) && continue
+            (length(nonzero) < length(pair_values) || !allunique(nonzero)) && return true
+        end
+    end
+    false
+end
+
+# Whether the node loops of all tensor-valued fields are unrolled (ast_loop_unroll).
+tensor_nodes_unrolled(layouts...) =
+    all(layout -> first(layout) == 1 || last(layout) <= MAX_UNROLL_SIZE,Iterators.flatten(layouts))
+
+# Linear local DOF of a node and a component of a field (field_dof_layouts): the node for
+# fields with one component per node, (node-1)*C + component for tensor-valued Lagrange
+# fields (tensor_dof_layout). For code that indexes by the linear local DOF, such as
+# untabulated shape functions and the dual basis.
+tensor_local_dof(node,component,C) = component + (node - 1)*C
+
+function local_dof_expr(field,node,component)
+    layout = field_tensor_layout(field)
+    layout === nothing && return node
+    # Arithmetic rather than a call, so constant folding resolves literal nodes.
+    :($component + ($node - 1)*$(first(layout)))
+end
+
+function local_dof_term(field,node::AbstractTerm,component::AbstractTerm)
+    layout = field_tensor_layout(field)
+    layout === nothing && return node
+    call_term(leaf_term(tensor_local_dof;is_compile_constant=true),node,component,
+        leaf_term(first(layout);is_compile_constant=true))
+end
+
+# Statements of the assembly templates assigning the integrand to v: the definitions of
+# an integrand with lifted definitions (ast_lift_blocks) come first.
+function integrand_statements(term)
+    term isa Expr && term.head === :block || return (:(v = $term),)
+    (term.args[1:end-1]...,:(v = $(term.args[end])))
+end
+
+# Element arrays allocated with node and component dimensions (field_dof_layouts), seen as
+# DOF-indexed matrices and vectors by the contributions (a reshape: the linear order is the
+# DOF order).
+element_matrix(a::AbstractMatrix) = a
+element_matrix(a::AbstractArray{<:Any,4}) = reshape(a,size(a,1)*size(a,2),size(a,3)*size(a,4))
+element_vector(a::AbstractVector) = a
+element_vector(a::AbstractMatrix) = vec(a)
 
 # This is the data needed to transform a
 # quantity into a term
@@ -583,11 +691,13 @@ function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
         index = GT.index(opts)
         face = domain_face_index(index)
         field = field_index(index,arg)
-        dof = dof_index(index,arg)
+        # Node and component of the local DOF (Index).
+        node_term = leaf_term(node_index(index,arg))
+        component_term = leaf_term(component_index(index,arg))
 
         f = leaf_term(GT.value; is_compile_constant=true)
         the_field_term = leaf_term(the_field; is_compile_constant=true)
-        (space_term, domain_term, face_term, field_term, dof_term, face_around_term) = map(leaf_term, (space, domain, face, field, dof, face_around))
+        (space_term, domain_term, face_term, field_term) = map(leaf_term, (space, domain, face, field))
         to_leaf_term = x -> (x isa AbstractTerm) ? x : leaf_term(x)
         is_reference = is_reference_domain(space_domain)
 
@@ -597,7 +707,7 @@ function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
             the_face_around_term = leaf_term(the_face_around;is_compile_constant=true)
             # face_around_term = leaf_term(nothing)
             face_around_term = leaf_term(face_around_index(index,arg))
-            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,dof_term,the_face_around_term,face_around_term)
+            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,the_face_around_term,face_around_term,node_term,component_term)
             FormArgumentTerm(dependencies, D, is_reference, :interior)
         elseif D==d+1 && faces_around !== nothing
             #NB this is not constant anymore
@@ -606,19 +716,20 @@ function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
             the_face_around_term = RefTerm(leaf_term(GT.faces_around(domain)),leaf_term(face))
             face_around_term = the_face_around_term
             # face_around_term = leaf_term(face_around_index(index,arg))
-            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,dof_term,the_face_around_term,face_around_term)
+            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,the_face_around_term,face_around_term,node_term,component_term)
             FormArgumentTerm(dependencies, D, is_reference, :boundary)
         else
             face_around_term = leaf_term(face_around_index(index,arg))
             the_face_around = :the_face_around
             the_face_around_term = leaf_term(the_face_around)
             n_faces_around = leaf_term(2;is_compile_constant=true) # Hard coded! But OK in practice.
-            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,dof_term,the_face_around_term,face_around_term)
+            dependencies = (f,space_term,domain_term,face_term,the_field_term,field_term,the_face_around_term,face_around_term,node_term,component_term)
             SkeletonTerm(FormArgumentTerm(dependencies, D, is_reference, :skeleton), n_faces_around,the_face_around)
         end
     end
 end
 
+# Dependencies: (f,space,domain,face,the_field,field,the_face_around,face_around,node,component).
 struct FormArgumentTerm <: AbstractTerm
     dependencies
     D::Int
@@ -628,7 +739,7 @@ struct FormArgumentTerm <: AbstractTerm
 end
 
 function prototype(term::FormArgumentTerm)
-    (f,space,domain,face,the_field,field,dof,the_face_around,face_around) = map(prototype,dependencies(term))
+    (f,space,domain,face,the_field,field,the_face_around,face_around) = map(prototype,dependencies(term))
     mesh_face = first(GT.faces(domain))
     rid = face_reference_id(space)[mesh_face]
     shape = first(shape_functions(reference_spaces(space)[rid]))
@@ -653,17 +764,17 @@ function replace_dependencies(term::FormArgumentTerm,dependencies)
 end
 
 function replace_the_face_around(term::FormArgumentTerm,the_face_around)
-    (f,space,domain,face,the_field,field,dof,_,face_around) = term.dependencies
-    dependencies = (f,space,domain,face,the_field,field,dof,the_face_around,face_around)
+    (f,space,domain,face,the_field,field,_,face_around,node,component) = term.dependencies
+    dependencies = (f,space,domain,face,the_field,field,the_face_around,face_around,node,component)
     FormArgumentTerm(dependencies, term.D, term.is_reference, term.integral_type)
 end
 
 function expression(term::FormArgumentTerm)
-    (f,space,domain,face,the_field,field,dof,the_face_around,face_around) = map(expression,term.dependencies)
+    (f,space,domain,face,the_field,field,the_face_around,face_around,node,component) = map(expression,term.dependencies)
     V = prototype(term.dependencies[2])
     mesh_expr = :(GT.mesh(GT.domain($space)))
     mesh_face = :(GT.faces($domain)[$face])
-    shape = shape_function_expr(V,mesh_expr,space,mesh_face,dof)
+    shape = shape_function_expr(V,mesh_expr,space,mesh_face,local_dof_expr(V,node,component))
     mask = :(($face_around == $the_face_around) & ($field == $the_field))
     :(form_argument_function($f,$shape,$mask))
 end
@@ -676,7 +787,7 @@ end
 
 function optimize_CallTerm(callee::FormArgumentTerm,coords::CoordinateTerm)
     (quadrature,face,point) = map(optimize,dependencies(coords))
-    TabulatedTerm(callee,quadrature,point)
+    tensor_lagrange_term(TabulatedTerm(callee,quadrature,point))
 end
 
 for op in [:value,:(ForwardDiff.gradient),:(ForwardDiff.jacobian)]
@@ -684,10 +795,10 @@ for op in [:value,:(ForwardDiff.gradient),:(ForwardDiff.jacobian)]
         function optimize_CallTerm_LeafTerm(
                 ::typeof($op),callee::LeafTerm,v::FormArgumentTerm,coords::CoordinateTerm)
             (quadrature,face,point) = map(optimize,dependencies(coords))
-            (f,space,domain,face,the_field,field,dof,the_face_around,face_around) = dependencies(v)
-            new_deps = (callee,space,domain,face,the_field,field,dof,the_face_around,face_around)
+            (f,space,domain,face,the_field,field,the_face_around,face_around,node,component) = dependencies(v)
+            new_deps = (callee,space,domain,face,the_field,field,the_face_around,face_around,node,component)
             v2 = replace_dependencies(v, new_deps)
-            TabulatedTerm(v2,quadrature,point)
+            tensor_lagrange_term(TabulatedTerm(v2,quadrature,point))
         end
     end
 end
@@ -803,7 +914,14 @@ function expression(term::TabulatedTerm)
 end
 
 function prototype_TabulatedTerm(parent::FormArgumentTerm,quadrature,point)
-    (f,space,domain,face,the_field,field,dof,the_face_around,face_around) = map(prototype,dependencies(parent))
+    (f,space,domain,face,the_field,field,the_face_around,face_around) = map(prototype,dependencies(parent))
+    if f isa TensorScalarFactor
+        # The scalar factor s (value) or the gradient g of s (Jacobian) of the shape
+        # function s e_c: an entry or a row of the value or Jacobian.
+        tensor_f = f isa TensorScalarFactor{typeof(value)} ? value : ForwardDiff.jacobian
+        P = prototype(form_argument_accessor(tensor_f,space,quadrature))
+        return tensor_f === value ? first(P) : P[1,:]
+    end
     prototype(form_argument_accessor(f,space,quadrature))
 end
 
@@ -827,7 +945,7 @@ end
 #end
 
 function expression_TabulatedTerm(parent::FormArgumentTerm,quadrature,point,Q)
-    (f,space,domain,face,the_field,field,dof,the_face_around,face_around) = dependencies(parent)
+    (f,space,domain,face,the_field,field,the_face_around,face_around,node,component) = dependencies(parent)
     #= TODO: Re-enable lower-dimensional form argument tabulation.
     if parent.D != num_dims(GT.domain(Q))
         # Traces evaluate the basis and Jacobian of the selected incident cell.
@@ -849,11 +967,349 @@ function expression_TabulatedTerm(parent::FormArgumentTerm,quadrature,point,Q)
     location = parent.D == num_dims(GT.domain(Q)) ? FaceLocation(mesh_face) :
         FaceSideLocation(mesh_face,integration_side_expr(parent.D,GT.domain(Q),quadrature,
             expression(face),expression(the_face_around)))
-    shape = shape_function_expr(func,mesh,V,Q,mesh_expr,expression(space),quadrature,
-        location,point,expression(dof))
-    mask = :(($(expression(face_around)) == $(expression(the_face_around))) &&
+    layout = field_tensor_layout(V)
+    # Node and component loop variables of the templates (field_dof_layouts).
+    node_expr,component_expr = expression(node),expression(component)
+    if func isa TensorScalarFactor
+        # Scalar factor of a TensorLagrangeTerm, which applies the masks.
+        return shape_function_expr(func,mesh,V,Q,mesh_expr,expression(space),
+            quadrature,location,point,node_expr)
+    end
+    shape = if layout !== nothing && is_tabulated_function(func)
+        # Other tabulated functions of a tensor-valued Lagrange field: index the table by
+        # the node and component loop variables.
+        C,_ = layout
+        shape_function_expr(tensor_dof_table(func,C),mesh,V,Q,mesh_expr,expression(space),
+            quadrature,location,point,(component_expr,node_expr))
+    else
+        # One component per node (the node is the local DOF), or an untabulated function.
+        shape_function_expr(func,mesh,V,Q,mesh_expr,expression(space),quadrature,
+            location,point,local_dof_expr(V,node_expr,component_expr))
+    end
+    mask = :(($(expression(face_around)) == $(expression(the_face_around))) &
         ($(expression(field)) == $(expression(the_field))))
     :(ifelse($mask,$shape,zero($shape)))
+end
+
+# Value or Jacobian of a tensor-valued Lagrange form argument with shape functions
+# s_node(x) e_c (has_lagrange_scalar_basis): the array whose entries are, for the
+# component c of the DOF (Index), s at linear index c and zero elsewhere (value), or g[j]
+# in row c and zero elsewhere (Jacobian, g the gradient of s), times the field and
+# face-around masks of the form argument (tensor_lagrange_entries).
+# Dependencies: (scalar, component, field, the_field, face_around, the_face_around), with
+# scalar the tabulated s or g (TabulatedTerm of the form argument with TensorScalarFactor).
+struct TensorLagrangeTerm <: AbstractTerm
+    dependencies
+    func::Any # value or ForwardDiff.jacobian
+    size::Tuple # of the value or Jacobian, (C,D) with D = length(g) for the Jacobian
+end
+
+dependencies(term::TensorLagrangeTerm) = term.dependencies
+replace_dependencies(term::TensorLagrangeTerm,dependencies) =
+    TensorLagrangeTerm(dependencies,term.func,term.size)
+
+function prototype(term::TensorLagrangeTerm)
+    scalar = prototype(first(dependencies(term)))
+    if term.func === value
+        SArray{Tuple{term.size...}}(ntuple(i -> i == 1 ? scalar : zero(scalar),Val(prod(term.size))))
+    else
+        C,D = term.size
+        SMatrix{C,D}(ntuple(k -> mod1(k,C) == 1 ? scalar[cld(k,C)] : zero(scalar[cld(k,C)]),Val(C*D)))
+    end
+end
+
+# The dense value or Jacobian, for calls that expand_tensor_call does not expand: the
+# entries ifelse(component == c, s, zero(s)) or ifelse(component == c, g[j], zero(g[j])),
+# masked as a whole by the form argument's field and face-around mask (so that a false
+# mask is a zero marker for constant folding). The scalar factor and the array are bound
+# to names, lifted before the integrand by ast_lift_blocks.
+function expression(term::TensorLagrangeTerm)
+    (scalar,component,field,the_field,face_around,the_face_around) = map(expression,dependencies(term))
+    factor,shape = gensym(:tensor_factor),gensym(:tensor_shape)
+    entry(c,x) = :(ifelse($component == $c,$x,zero($x)))
+    entries = if term.func === value
+        [entry(c,factor) for c in 1:prod(term.size)]
+    else
+        C,D = term.size
+        [entry(mod1(k,C),:($factor[$(cld(k,C))])) for k in 1:C*D]
+    end
+    T = typeof(prototype(term))
+    mask = :(($face_around == $the_face_around) & ($field == $the_field))
+    Expr(:block,:($factor = $scalar),:($shape = $T($(entries...))),:(ifelse($mask,$shape,zero($shape))))
+end
+
+# A tabulated value or Jacobian of a tensor-valued Lagrange form argument as a
+# TensorLagrangeTerm; other tabulated terms unchanged.
+function tensor_lagrange_term(term::TabulatedTerm)
+    parent = term.parent
+    deps = dependencies(parent)
+    (f,space,domain,face,the_field,field,the_face_around,face_around,node,component) = deps
+    func = prototype(f)
+    V = prototype(space)
+    (func === value || func === ForwardDiff.jacobian) || return term
+    (field_tensor_layout(V) !== nothing && has_lagrange_scalar_basis(V)) || return term
+    scalar_f = leaf_term(tensor_scalar_factor(func);is_compile_constant=true)
+    scalar = TabulatedTerm(replace_dependencies(parent,(scalar_f,Base.tail(deps)...)),
+        term.quadrature,term.point)
+    # Not square if the number of components is not the number of dimensions.
+    S = size(prototype_TabulatedTerm(parent,prototype(term.quadrature),nothing))
+    TensorLagrangeTerm((scalar,component,field,the_field,face_around,the_face_around),func,S)
+end
+
+# Function f as the callee of a term, written as its name (e.g. :+), as the constant
+# folding rules of the AST passes expect.
+symbolic_operator(f) = leaf_term(Symbol(f);prototype=f,is_compile_constant=true)
+
+# Expansion of calls on tensor-valued form arguments into entries (expand_tensor_call).
+# A call whose arguments include a TensorLagrangeTerm, or an EntriesTerm from a previous
+# expansion, is evaluated with the Julia function itself on static arrays of
+# SymbolicEntry, symbolic scalars. The result is a scalar term or an EntriesTerm. Other
+# arguments enter as symbolic scalars (numbers) or arrays of their entries (static
+# arrays). A call that this evaluation does not support (e.g. a branch on a value) stays
+# a call on the dense arrays.
+#
+# A SymbolicEntry is a sum of masked terms, sum(ifelse(mask, value, 0)), stored as
+# groups mask => value. A mask is a vector of conditions (atoms) on the loop indices:
+# the field and face-around mask of a form argument, or component == c for the DOF's
+# component. The entries of a TensorLagrangeTerm are single groups. Products merge the
+# masks and drop groups whose masks require two components of one DOF; sums add the
+# values of equal masks. So the expansion of, e.g., the dot product of two Jacobians has
+# one group per component instead of a masked product per entry, and constant folding
+# selects the group of each component pair once the loops are unrolled.
+const SymbolicGroups = Vector{Pair{Vector{Any},AbstractTerm}}
+
+struct SymbolicEntry{T} <: Number
+    groups::SymbolicGroups
+    prototype::T
+end
+
+symbolic_value(term,p=prototype(term)) = SymbolicEntry(SymbolicGroups([Any[] => term]),p)
+
+function symbolic_constant(x)
+    iszero(x) && return SymbolicEntry(SymbolicGroups(),x)
+    symbolic_value(leaf_term(x;is_compile_constant=true),x)
+end
+
+# Atoms are (key, condition term); keys identify equal conditions of different terms.
+atom_key(atom) = first(atom)
+same_mask(a,b) = map(atom_key,a) == map(atom_key,b)
+sort_mask!(mask) = sort!(mask;by = atom -> string(atom_key(atom)))
+
+function merge_masks(a,b)
+    mask = copy(a)
+    for atom in b
+        key = atom_key(atom)
+        any(x -> atom_key(x) == key,mask) && continue
+        if first(key) === :component && any(x -> first(atom_key(x)) === :component &&
+                atom_key(x)[2] == key[2] && atom_key(x)[3] != key[3],mask)
+            return nothing # two components of one DOF
+        end
+        push!(mask,atom)
+    end
+    sort_mask!(mask)
+end
+
+function add_group!(groups,mask,value)
+    for (i,(m,v)) in enumerate(groups)
+        if same_mask(m,mask)
+            groups[i] = m => call_term(symbolic_operator(+),v,value)
+            return groups
+        end
+    end
+    push!(groups,mask => value)
+end
+
+# The scalar term of a SymbolicEntry.
+function symbolic_term(e::SymbolicEntry)
+    op = symbolic_operator
+    isempty(e.groups) && return leaf_term(zero(e.prototype);is_compile_constant=true)
+    terms = map(e.groups) do (mask,v)
+        isempty(mask) && return v
+        condition = reduce((x,y) -> call_term(op(&),x,y),map(last,mask))
+        call_term(op(ifelse),condition,v,call_term(op(zero),v))
+    end
+    reduce((x,y) -> call_term(op(+),x,y),terms)
+end
+
+function Base.:+(a::SymbolicEntry,b::SymbolicEntry)
+    groups = copy(a.groups)
+    foreach(((m,v),) -> add_group!(groups,m,v),b.groups)
+    SymbolicEntry(groups,a.prototype+b.prototype)
+end
+
+# A unary function that maps zero to zero commutes with the masks of the groups,
+# ifelse(mask, value, 0), so it applies to each group value.
+function map_groups(f,a::SymbolicEntry)
+    groups = SymbolicGroups([m => call_term(symbolic_operator(f),v) for (m,v) in a.groups])
+    SymbolicEntry(groups,f(a.prototype))
+end
+
+Base.:-(a::SymbolicEntry) = map_groups(-,a)
+
+Base.:-(a::SymbolicEntry,b::SymbolicEntry) = a + (-b)
+
+function Base.:*(a::SymbolicEntry,b::SymbolicEntry)
+    groups = SymbolicGroups()
+    for (ma,va) in a.groups, (mb,vb) in b.groups
+        mask = merge_masks(ma,mb)
+        mask === nothing || add_group!(groups,mask,call_term(symbolic_operator(*),va,vb))
+    end
+    SymbolicEntry(groups,a.prototype*b.prototype)
+end
+
+function Base.:/(a::SymbolicEntry,b::SymbolicEntry)
+    denominator = symbolic_term(b)
+    groups = SymbolicGroups([m => call_term(symbolic_operator(/),v,denominator) for (m,v) in a.groups])
+    SymbolicEntry(groups,a.prototype/b.prototype)
+end
+
+Base.:+(a::SymbolicEntry) = a
+# Decided by the prototype (the value type): for real entries, conj and real are the
+# identity and imag is zero; complex entries apply them to each group value. E.g. dot
+# conjugates the entries of its first argument, which carry a complex coefficient.
+Base.conj(a::SymbolicEntry) = a.prototype isa Real ? a : map_groups(conj,a)
+Base.real(a::SymbolicEntry) = a.prototype isa Real ? a : map_groups(real,a)
+Base.imag(a::SymbolicEntry) = a.prototype isa Real ? zero(a) : map_groups(imag,a)
+Base.float(a::SymbolicEntry) = typeof(float(a.prototype)) === typeof(a.prototype) ? a : map_groups(float,a)
+Base.muladd(a::SymbolicEntry,b::SymbolicEntry,c::SymbolicEntry) = a*b+c
+Base.zero(a::SymbolicEntry) = SymbolicEntry(SymbolicGroups(),zero(a.prototype))
+Base.zero(::Type{SymbolicEntry{T}}) where T = symbolic_constant(zero(T))
+Base.one(::Type{SymbolicEntry{T}}) where T = symbolic_constant(one(T))
+Base.convert(::Type{SymbolicEntry{T}},a::SymbolicEntry{T}) where T = a
+Base.convert(::Type{SymbolicEntry{T}},a::SymbolicEntry) where T = SymbolicEntry(a.groups,convert(T,a.prototype))
+Base.convert(::Type{SymbolicEntry{T}},x::Number) where T = symbolic_constant(convert(T,x))
+Base.promote_rule(::Type{SymbolicEntry{T}},::Type{S}) where {T,S<:Number} = SymbolicEntry{promote_type(T,S)}
+Base.promote_rule(::Type{SymbolicEntry{T}},::Type{SymbolicEntry{S}}) where {T,S} = SymbolicEntry{promote_type(T,S)}
+
+# The entries of a TensorLagrangeTerm as SymbolicEntry with the shape of the value or
+# Jacobian: the value entry c is s and the Jacobian entries (c,j) are g[j], masked by the
+# form argument's field and face-around mask and component == c. With a vector of
+# bindings, s or g is a name bound to the scalar factor (pushed to the vector), so that
+# the factor appears once in the expanded expression (TensorBindingsTerm).
+function tensor_lagrange_symbolic_entries(term::TensorLagrangeTerm,bindings=nothing)
+    (scalar,component,field,the_field,face_around,the_face_around) = dependencies(term)
+    if bindings !== nothing
+        name = gensym(:tensor_factor)
+        push!(bindings,name => scalar)
+        scalar = leaf_term(name;prototype=prototype(scalar))
+    end
+    op = symbolic_operator
+    literal(i) = leaf_term(i;is_compile_constant=true)
+    eq(a,b) = call_term(op(==),a,b)
+    form_key = (:form,map(expression,(face_around,the_face_around,field,the_field)))
+    form_atom = (form_key,call_term(op(&),eq(face_around,the_face_around),eq(field,the_field)))
+    component_atom(c) = ((:component,expression(component),c),eq(component,literal(c)))
+    entry(c,x) = SymbolicEntry(SymbolicGroups([sort_mask!(Any[form_atom,component_atom(c)]) => x]),prototype(x))
+    if term.func === value
+        S = term.size
+        SArray{Tuple{S...}}(ntuple(c -> entry(c,scalar),Val(prod(S))))
+    else
+        C,D = term.size
+        SMatrix{C,D}(ntuple(k -> entry(mod1(k,C),RefTerm(scalar,literal(cld(k,C)))),Val(C*D)))
+    end
+end
+
+# The same entries as scalar terms, ifelse(mask, s, zero(s)) and ifelse(mask, g[j], zero(g[j])).
+tensor_lagrange_entries(term::TensorLagrangeTerm) = map(symbolic_term,tensor_lagrange_symbolic_entries(term))
+
+# Definitions name = factor of the bindings of an expansion, before an expression.
+function bindings_expression(names,factors,expr)
+    isempty(names) && return expr
+    Expr(:block,map((n,f) -> :($n = $(expression(f))),names,factors)...,expr)
+end
+
+# Scalar term from expand_tensor_call with the scalar factors of tensor-valued form
+# arguments bound to names: begin name = factor; ...; body end. The assembly
+# expressions lift the definitions before the integrand (ast_lift_blocks).
+# Dependencies: (body, factors...).
+struct TensorBindingsTerm <: AbstractTerm
+    names::Tuple
+    dependencies::Tuple
+end
+
+bindings(term::TensorBindingsTerm) = term.names
+dependencies(term::TensorBindingsTerm) = term.dependencies
+replace_dependencies(term::TensorBindingsTerm,dependencies) = TensorBindingsTerm(term.names,Tuple(dependencies))
+prototype(term::TensorBindingsTerm) = prototype(first(term.dependencies))
+expression(term::TensorBindingsTerm) =
+    bindings_expression(term.names,Base.tail(term.dependencies),expression(first(term.dependencies)))
+
+# Static array of scalar terms from expand_tensor_call, with the bindings of its scalar
+# factors as in TensorBindingsTerm. Dependencies: (terms..., factors...).
+struct EntriesTerm <: AbstractTerm
+    entries::StaticArray # of SymbolicEntry
+    names::Tuple
+    dependencies::Tuple
+end
+
+function EntriesTerm(entries,bindings)
+    terms = Tuple(map(symbolic_term,entries))
+    EntriesTerm(entries,Tuple(map(first,bindings)),(terms...,map(last,bindings)...))
+end
+
+bindings(term::EntriesTerm) = term.names
+dependencies(term::EntriesTerm) = term.dependencies
+entry_terms(term::EntriesTerm) = term.dependencies[1:length(term.entries)]
+binding_pairs(term::EntriesTerm) = map(Pair,term.names,term.dependencies[length(term.entries)+1:end])
+
+function replace_dependencies(term::EntriesTerm,dependencies)
+    n = length(term.entries)
+    entries = map((e,t) -> symbolic_value(t,e.prototype),Tuple(term.entries),Tuple(dependencies[1:n]))
+    EntriesTerm(similar_type(term.entries)(entries),term.names,Tuple(dependencies))
+end
+
+prototype(term::EntriesTerm) = map(e -> e.prototype,term.entries)
+
+function expression(term::EntriesTerm)
+    T = typeof(prototype(term))
+    n = length(term.entries)
+    bindings_expression(term.names,term.dependencies[n+1:end],
+        :($T($(map(expression,entry_terms(term))...))))
+end
+
+# Argument of an expanded call: entries of tensor-valued form arguments and of previous
+# expansions (their bindings added to `bindings`), symbolic scalars and arrays of
+# symbolic entries otherwise, bound to names like the scalar factors; nothing if the
+# argument is neither a number nor a static array.
+function symbolic_argument(term,bindings)
+    term isa TensorLagrangeTerm && return tensor_lagrange_symbolic_entries(term,bindings)
+    if term isa EntriesTerm
+        append!(bindings,binding_pairs(term))
+        return term.entries
+    end
+    p = prototype(term)
+    (p isa Number || p isa StaticArray) || return nothing
+    # Bound to a name, as the scalar factors, unless a leaf.
+    if !(term isa LeafTerm)
+        name = gensym(:tensor_factor)
+        push!(bindings,name => term)
+        term = leaf_term(name;prototype=p)
+    end
+    p isa Number && return symbolic_value(term,p)
+    entry(i) = symbolic_value(RefTerm(term,leaf_term(i;is_compile_constant=true)),p[i])
+    similar_type(p,SymbolicEntry{eltype(p)})(ntuple(entry,Val(length(p))))
+end
+
+function expand_tensor_call(callee,args)
+    any(a -> a isa TensorLagrangeTerm || a isa EntriesTerm,args) || return nothing
+    callee isa LeafTerm || return nothing
+    bindings = Pair{Symbol,AbstractTerm}[]
+    symbolic_args = map(a -> symbolic_argument(a,bindings),args)
+    any(isnothing,symbolic_args) && return nothing
+    result = try
+        prototype(callee)(symbolic_args...)
+    catch
+        return nothing
+    end
+    if result isa SymbolicEntry
+        body = symbolic_term(result)
+        isempty(bindings) && return body
+        TensorBindingsTerm(Tuple(map(first,bindings)),(body,map(last,bindings)...))
+    elseif result isa StaticArray && eltype(result) <: SymbolicEntry
+        EntriesTerm(result,bindings)
+    else
+        nothing
+    end
 end
 
 #function expression(term::TabulatedTerm{<:FormArgumentTerm})
@@ -1175,7 +1631,7 @@ function dual_basis_quantity(space::AbstractSpace)
         d = num_dims(domain)
         index = opts.index
         domain_face = leaf_term(domain_face_index(index))
-        dof = leaf_term(dof_index(index,1))
+        dof = local_dof_term(space,leaf_term(node_index(index,1)),leaf_term(component_index(index,1)))
         domain_face_to_face = call_term(map(leaf_term,(GT.faces,domain))...)
         face = RefTerm(domain_face_to_face,domain_face)
         @assert num_dims(domain_space) == d
@@ -1584,8 +2040,9 @@ function bindings(term::VectorAssemblyTerm)
     point = point_index(index)
     field = field_index(index,1)
     face_around = face_around_index(index,1)
-    dof = dof_index(index,1)
-    (term.alloc_arg,face,point,field,face_around,dof)
+    node = node_index(index,1)
+    component = component_index(index,1)
+    (term.alloc_arg,face,point,field,face_around,node,component)
 end
 
 function dependencies(term::VectorAssemblyTerm)
@@ -1599,8 +2056,10 @@ function bindings(term::MatrixAssemblyTerm)
     point = point_index(index)
     field_test, field_trial = field_index(index,1), field_index(index,2)
     face_around_test, face_around_trial = face_around_index(index,1), face_around_index(index,2)
-    dof_test, dof_trial = dof_index(index,1), dof_index(index,2)
-    (term.alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,dof_trial,dof_test)
+    node_test, node_trial = node_index(index,1), node_index(index,2)
+    component_test, component_trial = component_index(index,1), component_index(index,2)
+    (term.alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,
+        node_trial,node_test,component_trial,component_test)
 end
 
 function dependencies(term::MatrixAssemblyTerm)
@@ -1643,8 +2102,9 @@ end
 # We can specialize for particular cases if needed
 function expression(term::VectorAssemblyTerm)
     (term2,space,quadrature,alloc) = map(expression,dependencies(term))
+    term2 = ast_lift_blocks(term2)
     # TODO: Pass the execution policy through the vector term and prepare Jacobian coordinates here.
-    (alloc_arg,face,point,field,face_around,dof) = bindings(term)
+    (alloc_arg,face,point,field,face_around,node,component) = bindings(term)
     options = term.optimize_options
     # dof_v = :($dof -> $term2)
     # block_dof_v = :( ($field,$face_around) -> $dof_v)
@@ -1654,7 +2114,7 @@ function expression(term::VectorAssemblyTerm)
     # expr = :($alloc_arg->$body)
     # expr
 
-    loop_vars = (face, point, field, face_around, dof)
+    loop_vars = (face, point, field, face_around, node, component)
     # expr_L = topological_sort(term2, loop_vars)
     # body = generate_vector_assembly_loop_body(term.field_n_faces_around, expr_L, (space,quadrature,alloc), loop_vars)
     # expr = :($alloc_arg->$body)
@@ -1665,13 +2125,12 @@ function expression(term::VectorAssemblyTerm)
 
     # For uniform reference elements and quadrature rules, these are exact counts.
     npoints = max_num_points(prototype(term.quadrature))
-    field_ndofs = map(max_num_reference_dofs,fields(prototype(term.space)))
     dofs = field_dofs_expr(prototype(term.space), GT.domain(prototype(term.quadrature)),
         space, quadrature, field, face, face_around)
     alloc_prototype = prototype(term.alloc)
     scalar_type = alloc_prototype isa Symbol ? nothing : eltype(alloc_prototype)
     body = generate_vector_assembly_template(term2, term.field_n_faces_around, (space, quadrature, alloc), loop_vars;
-        npoints, field_ndofs, dofs, scalar_type)
+        npoints, dofs, scalar_type, field_dof_layouts = field_dof_layouts(prototype(term.space)))
 
     non_unroll_loop_vars = Set([point])
     body_optimized = ast_optimize_with_options(body, non_unroll_loop_vars, options)
@@ -1683,8 +2142,10 @@ end
 
 function expression(term::MatrixAssemblyTerm)
     (term2,space_trial,space_test,quadrature,alloc) = map(expression,dependencies(term))
+    term2 = ast_lift_blocks(term2)
     term2 = ast_prepare_jacobian_coordinates(term2,term.workspace_backend)
-    (alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,dof_trial,dof_test) = bindings(term)
+    (alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,
+        node_trial,node_test,component_trial,component_test) = bindings(term)
     options = term.optimize_options
     # V0: hand-written
     # dof_v = :(($dof_trial) -> ($dof_test) -> $term2)
@@ -1694,7 +2155,8 @@ function expression(term::MatrixAssemblyTerm)
     # body = :(matrix_assembly_loop!($face_point_block_dof_v,$alloc,$space_trial,$space_test,$quadrature))
     # expr = :($alloc_arg->$body)
     # expr
-    loop_vars = (face, point, field_trial, field_test, face_around_trial, face_around_test, dof_trial, dof_test)
+    loop_vars = (face, point, field_trial, field_test, face_around_trial, face_around_test,
+        node_trial, node_test, component_trial, component_test)
 
     # V1: normal hoisting
     # expr_L = topological_sort(term2, loop_vars) 
@@ -1714,23 +2176,54 @@ function expression(term::MatrixAssemblyTerm)
     # generate loops for term
     # For uniform reference elements and quadrature rules, these are exact counts.
     npoints = max_num_points(prototype(term.quadrature))
-    field_ndofs_trial = map(max_num_reference_dofs,fields(prototype(term.space_trial)))
-    field_ndofs_test = map(max_num_reference_dofs,fields(prototype(term.space_test)))
     alloc_prototype = prototype(term.alloc)
     scalar_type = alloc_prototype isa Symbol ? nothing : eltype(alloc_prototype)
-    element_values = :(be[$face_around_test,$face_around_trial,$field_test,$field_trial])
-    contribution = matrix_contribution_expr(alloc_prototype,element_values,
-        (prototype(term.space_trial),prototype(term.space_test),prototype(term.quadrature)),
-        (space_trial,space_test,quadrature,alloc),loop_vars)
-    body = generate_matrix_assembly_template(term2, term.field_n_faces_around_trial, term.field_n_faces_around_test, (space_trial, space_test, quadrature, alloc), loop_vars;
-        npoints, field_ndofs_trial, field_ndofs_test, scalar_type, contribution)
-    # rewrite
-
+    # Node and component loops (field_dof_layouts).
+    layouts_trial = field_dof_layouts(prototype(term.space_trial))
+    layouts_test = field_dof_layouts(prototype(term.space_test))
+    tensor_dofs = has_tensor_dofs(layouts_trial) || has_tensor_dofs(layouts_test)
+    is_element_csc = alloc_prototype isa MatrixAllocation && is_element_csc_allocation(alloc_prototype.allocation)
     non_unroll_loop_vars = Set([point])
-    body_optimized = ast_optimize_with_options(body, non_unroll_loop_vars, options)
-    if alloc_prototype isa MatrixAllocation && is_element_csc_allocation(alloc_prototype.allocation)
-        body_optimized = substitute_element_csc_contribution_bases(body_optimized,alloc_prototype)
+    function optimized_body(component_blocks)
+        element_values = :(be[$face_around_test,$face_around_trial,$field_test,$field_trial])
+        components = nothing
+        if component_blocks
+            element_values = :(be[$face_around_test,$face_around_trial,$field_test,$field_trial,$component_test,$component_trial])
+            components = (component_test,component_trial,
+                :(($(map(first,layouts_test)...),)[$field_test]),
+                :(($(map(first,layouts_trial)...),)[$field_trial]))
+        elseif tensor_dofs
+            # Element matrices with component dimensions (generate_matrix_assembly_template).
+            element_values = :(GT.element_matrix($element_values))
+        end
+        contribution = matrix_contribution_expr(alloc_prototype,element_values,
+            (prototype(term.space_trial),prototype(term.space_test),prototype(term.quadrature)),
+            (space_trial,space_test,quadrature,alloc),loop_vars;components)
+        body = generate_matrix_assembly_template(term2, term.field_n_faces_around_trial, term.field_n_faces_around_test, (space_trial, space_test, quadrature, alloc), loop_vars;
+            npoints, scalar_type, contribution, field_dof_layouts_trial = layouts_trial,
+            field_dof_layouts_test = layouts_test, component_blocks)
+        body_optimized = ast_optimize_with_options(body, non_unroll_loop_vars, options)
+        is_element_csc || return body_optimized
+        # Blocks without contributions (e.g. a pressure-pressure block, or, with component
+        # blocks, the blocks of two different components of a vector Laplacian) are dropped;
+        # blocks with the same contributions (the diagonal component blocks of a vector
+        # Laplacian) are shared.
+        body_optimized,_ = ast_reduce_element_blocks(body_optimized)
+        substitute_element_csc_contribution_bases(body_optimized,alloc_prototype)
     end
+    # Element CSC with tensor-valued fields: accumulate one block per pair of components
+    # when that drops or shares a component block (integrand_component_savings, e.g. the
+    # vector Laplacian), or when the node loops are unrolled (small blocks indexed by literal
+    # nodes, which stay in registers). Otherwise (e.g. linear elasticity of Q2 fields, which
+    # couples all components) the element matrix of a field pair stays one array: on the GPU,
+    # one block per component pair is slower then. Decided before generating the loops, so
+    # that the AST pipeline runs once.
+    component_blocks = tensor_dofs && is_element_csc &&
+        (tensor_nodes_unrolled(layouts_trial,layouts_test) ||
+         integrand_component_savings(term2,
+            (face_around_test,face_around_trial,field_test,field_trial,component_test,component_trial),
+            layouts_test,layouts_trial,term.field_n_faces_around_test,term.field_n_faces_around_trial))
+    body_optimized = optimized_body(component_blocks)
     # display(body_optimized)
     # Empty domains are excluded before lowering (fused_assembly_expression).
     expr = quote
@@ -1741,13 +2234,19 @@ function expression(term::MatrixAssemblyTerm)
     expr
 end
 
-function matrix_contribution_expr(alloc_prototype,values,prototypes,dependencies,bindings)
+function matrix_contribution_expr(alloc_prototype,values,prototypes,dependencies,bindings;components=nothing)
     space_trial,space_test,quadrature,alloc = dependencies
-    face,point,field_trial,field_test,side_trial,side_test,dof_trial,dof_test = bindings
+    face,point,field_trial,field_test,side_trial,side_test = bindings
     if alloc_prototype isa MatrixAllocation && is_element_csc_allocation(alloc_prototype.allocation)
-        return :(GT.contribute_element!($alloc,$values,$field_test,$field_trial,
+        components === nothing && return :(GT.contribute_element!($alloc,$values,$field_test,$field_trial,
             $face,$side_test,$side_trial))
+        # Block of a (test, trial) pair of components (generate_matrix_assembly_template).
+        component_test,component_trial,ncomponents_test,ncomponents_trial = components
+        return :(GT.contribute_element!($alloc,$values,$field_test,$field_trial,
+            $face,$side_test,$side_trial,$component_test,$component_trial,
+            $ncomponents_test,$ncomponents_trial))
     end
+    components === nothing || throw(ArgumentError("component blocks require element CSC assembly"))
     # Build coordinate dependencies only for methods that consume them. Unknown
     # allocation prototypes retain the original contribution/collector interface.
     trial_prototype,test_prototype,quadrature_prototype = prototypes
@@ -1812,6 +2311,22 @@ function substitute_element_csc_contribution_bases(body,alloc_prototype=nothing)
                     base,nrows,ncols = layout
                     base == -1 && return nothing
                     return :(GT.contribute_element_block!($alloc,$values,$element,$base,$nrows,$ncols))
+                end
+            end
+        end
+        if node.head == :call && first(node.args) == :(GT.contribute_element!) && length(node.args) == 12
+            # Component block (ci,cj) of a field pair, see matrix_contribution_expr.
+            _,alloc,values,field_i,field_j,element,side_i,side_j,ci,cj,nci,ncj = node.args
+            if all(x->x isa Integer,(field_i,field_j,ci,cj,nci,ncj))
+                layout = literal_element_csc_contribution_layout(alloc_prototype,field_i,field_j,side_i,side_j)
+                if layout !== nothing
+                    base,nrows,ncols = layout
+                    base == -1 && return nothing
+                    nci == ncj == 1 && return :(GT.contribute_element_block!($alloc,$values,$element,$base,$nrows,$ncols))
+                    # Packed entry of the DOFs ((i-1)nci+ci, (j-1)ncj+cj): strides nci and ncj*nrows.
+                    block_base,(row_stride,col_stride) = component_block_layout(base,nrows,ci,cj,nci,ncj)
+                    return :(GT.contribute_element_block!($alloc,$values,$element,$block_base,
+                        $(div(nrows,nci)),$(div(ncols,ncj)),$row_stride,$col_stride))
                 end
             end
         end
@@ -2304,13 +2819,22 @@ end
 # TODO: Rename template locals such as `domain` to avoid shadowing getter functions,
 # then use consistent unqualified getter expressions in the compiler.
 function generate_matrix_assembly_template(term, field_n_faces_around_trial, field_n_faces_around_test, dependencies, bindings;
-    npoints, field_ndofs_trial, field_ndofs_test, contribution, scalar_type=nothing)
-    # expr_L: a list of block in the order of (global, face, point, field_trial, field_test, face_around_trial, face_around_test, dof_trial, dof_test)
+    npoints, field_dof_layouts_trial, field_dof_layouts_test, contribution, scalar_type=nothing,
+    component_blocks=false)
     # dependencies: (space_trial, space_test, quadrature, alloc)
-    # bindings: (face, point, field_trial, field_test, face_around_trial, face_around_test, dof_trial, dof_test)
+    # bindings: (face, point, field_trial, field_test, face_around_trial, face_around_test,
+    #   node_trial, node_test, component_trial, component_test)
+    # The DOFs of every field are looped over as nodes and components (field_dof_layouts;
+    # component loops innermost and unrolled, so a field with one component per node gets
+    # the literal component 1). If a field of either space has several components, the
+    # element matrix of a field pair is a (C_test, nnodes_test, C_trial, nnodes_trial) array
+    # indexed by these loop variables (its column-major linear index is the one of the
+    # (ndofs_test, ndofs_trial) matrix); otherwise it is the (nnodes_test, nnodes_trial)
+    # matrix indexed by the node loop variables. (On the CPU, the leading dimensions of
+    # size 1 would hide the unit stride of the node loops, which then do not vectorize.)
     (space_trial, space_test, quadrature, alloc) = dependencies
-    (face, point, field_trial_symbol, field_test_symbol, face_around_trial_symbol, face_around_test_symbol, dof_trial, dof_test) = bindings # TODO: replace field_symbol and face_around_symbol
-    # v = last_symbol(expr_L)
+    (face, point, field_trial_symbol, field_test_symbol, face_around_trial_symbol, face_around_test_symbol,
+        node_trial, node_test, component_trial, component_test) = bindings # TODO: replace field_symbol and face_around_symbol
 
     nfields_trial = length(field_n_faces_around_trial)
     nfields_test = length(field_n_faces_around_test)
@@ -2320,8 +2844,71 @@ function generate_matrix_assembly_template(term, field_n_faces_around_trial, fie
 
     field_n_faces_around_trial = :(($(field_n_faces_around_trial...), ))
     field_n_faces_around_test = :(($(field_n_faces_around_test...), ))
-    field_ndofs_trial = :(($(field_ndofs_trial...), ))
-    field_ndofs_test = :(($(field_ndofs_test...), ))
+    field_tuple(layouts,i) = :(($(map(layout -> layout[i],layouts)...), ))
+    field_ncomponents_trial, field_nnodes_trial = map(i -> field_tuple(field_dof_layouts_trial,i),(1,2))
+    field_ncomponents_test, field_nnodes_test = map(i -> field_tuple(field_dof_layouts_test,i),(1,2))
+
+    # Element matrices be[face_around_test, face_around_trial, field_test, field_trial]
+    # (allocation, zero fill and contribution statements, see component_blocks below).
+    be_dims = (max_face_around_test, max_face_around_trial, nfields_test, nfields_trial)
+    be_index = (face_around_test_symbol, face_around_trial_symbol, field_test_symbol, field_trial_symbol)
+    component_dims = has_tensor_dofs(field_dof_layouts_trial) || has_tensor_dofs(field_dof_layouts_test)
+    nnodes_dims = (:($field_nnodes_test[$field_test_symbol]), :($field_nnodes_trial[$field_trial_symbol]))
+    alloc_dims, entry = if component_dims
+        ((:($field_ncomponents_test[$field_test_symbol]), nnodes_dims[1],
+            :($field_ncomponents_trial[$field_trial_symbol]), nnodes_dims[2]),
+         (component_test, node_test, component_trial, node_trial))
+    else
+        (nnodes_dims, (node_test, node_trial))
+    end
+    init_alloc = :(be[$(be_index...)] = alloc_zeros(var_str_init, T, $(alloc_dims...)))
+    zero_fill = :(fill!(be[$(be_index...)], z))
+    accumulation = :(be[$(be_index...)][$(entry...)] += v)
+    if component_blocks
+        # Element CSC: one (nnodes_test, nnodes_trial) block per pair of components,
+        # be[..., component_test, component_trial], contributed with strided slots
+        # (the contribution receives the component loop variables). Blocks that receive
+        # no or the same increments are dropped or shared afterwards.
+        max_ncomponents(layouts) = maximum(first,layouts)
+        be_dims = (be_dims..., max_ncomponents(field_dof_layouts_test), max_ncomponents(field_dof_layouts_trial))
+        block_index = (be_index..., component_test, component_trial)
+        component_loops(body) = :(for $component_trial in 1:$field_ncomponents_trial[$field_trial_symbol]
+            for $component_test in 1:$field_ncomponents_test[$field_test_symbol]
+                $body
+            end
+        end)
+        init_alloc = component_loops(:(be[$(block_index...)] = alloc_zeros(var_str_init, T,
+            $field_nnodes_test[$field_test_symbol], $field_nnodes_trial[$field_trial_symbol])))
+        zero_fill = component_loops(:(fill!(be[$(block_index...)], z)))
+        contribution = component_loops(contribution)
+        accumulation = :(be[$(block_index...)][$node_test, $node_trial] += v)
+    end
+    point_loop = :(for $point in 1:$npoints
+        for $field_trial_symbol in 1:$nfields_trial
+            n_faces_around_trial = $field_n_faces_around_trial[$field_trial_symbol]
+            for $field_test_symbol in 1:$nfields_test
+                n_faces_around_test = $field_n_faces_around_test[$field_test_symbol]
+                for $face_around_trial_symbol in 1:n_faces_around_trial
+                    ncomponents_trial = $field_ncomponents_trial[$field_trial_symbol]
+                    nnodes_trial = $field_nnodes_trial[$field_trial_symbol]
+                    for $face_around_test_symbol in 1:n_faces_around_test
+                        ncomponents_test = $field_ncomponents_test[$field_test_symbol]
+                        nnodes_test = $field_nnodes_test[$field_test_symbol]
+                        for $node_trial in 1:nnodes_trial
+                            for $node_test in 1:nnodes_test
+                                for $component_trial in 1:ncomponents_trial
+                                    for $component_test in 1:ncomponents_test
+                                        $(integrand_statements(term)...)
+                                        $accumulation
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
 
     domain_data_expr = :(domain_integration_data(GT.domain($quadrature)))
     scalar_type_expr = scalar_type === nothing ? :(eltype($alloc)) : scalar_type
@@ -2330,7 +2917,7 @@ function generate_matrix_assembly_template(term, field_n_faces_around_trial, fie
         z = zero(T)
         nfaces = length(domain_faces($domain_data_expr))
 
-        be = alloc_zeros("be",Any, $max_face_around_test, $max_face_around_trial, $nfields_test, $nfields_trial)
+        be = alloc_zeros("be",Any, $(be_dims...))
         for $field_trial_symbol in 1:$nfields_trial 
             n_faces_around_trial_init = $field_n_faces_around_trial[$field_trial_symbol]
             for $field_test_symbol in 1:$nfields_test
@@ -2338,8 +2925,7 @@ function generate_matrix_assembly_template(term, field_n_faces_around_trial, fie
                 for $face_around_trial_symbol in 1:n_faces_around_trial_init
                     for $face_around_test_symbol in 1:n_faces_around_test_init
                         var_str_init = "be_for_$($field_test_symbol)_$($field_trial_symbol)_$($face_around_test_symbol)_$($face_around_trial_symbol)"
-                        be[$face_around_test_symbol, $face_around_trial_symbol, $field_test_symbol, $field_trial_symbol] = 
-                            alloc_zeros(var_str_init, T, $field_ndofs_test[$field_test_symbol], $field_ndofs_trial[$field_trial_symbol])
+                        $init_alloc
                     end
                 end
             end
@@ -2352,32 +2938,13 @@ function generate_matrix_assembly_template(term, field_n_faces_around_trial, fie
                     n_faces_around_test_zero = $field_n_faces_around_test[$field_test_symbol]
                     for $face_around_trial_symbol in 1:n_faces_around_trial_zero
                         for $face_around_test_symbol in 1:n_faces_around_test_zero
-                            fill!(be[$face_around_test_symbol, $face_around_trial_symbol, $field_test_symbol, $field_trial_symbol], z)
+                            $zero_fill
                         end
                     end
                 end
             end
 
-            for $point in 1:$npoints
-                for $field_trial_symbol in 1:$nfields_trial
-                    n_faces_around_trial = $field_n_faces_around_trial[$field_trial_symbol]
-                    for $field_test_symbol in 1:$nfields_test
-                        n_faces_around_test = $field_n_faces_around_test[$field_test_symbol]
-                        for $face_around_trial_symbol in 1:n_faces_around_trial
-                            ndofs_trial = $field_ndofs_trial[$field_trial_symbol]
-                            for $face_around_test_symbol in 1:n_faces_around_test
-                                ndofs_test = $field_ndofs_test[$field_test_symbol]
-                                for $dof_trial in 1:ndofs_trial
-                                    for $dof_test in 1:ndofs_test
-                                        v = $term
-                                        be[$face_around_test_symbol, $face_around_trial_symbol, $field_test_symbol, $field_trial_symbol][$dof_test, $dof_trial] += v
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+            $point_loop
 
             for $field_trial_symbol in 1:$nfields_trial
                 n_faces_around_trial_contribute = $field_n_faces_around_trial[$field_trial_symbol]
@@ -2404,20 +2971,43 @@ end
 # TODO: Rename template locals such as `domain` to avoid shadowing getter functions,
 # then use consistent unqualified getter expressions in the compiler.
 function generate_vector_assembly_template(term, field_n_faces_around, dependencies, bindings;
-    npoints, field_ndofs, dofs, scalar_type=nothing)
-    # expr_L: a list of block in the order of (global, face, point, field_trial, field_test, face_around_trial, face_around_test, dof_trial, dof_test)
-    # dependencies: (space_trial, space_test, quadrature, alloc)
-    # bindings: (face, point, field_trial, field_test, face_around_trial, face_around_test, dof_trial, dof_test)
+    npoints, field_dof_layouts, dofs, scalar_type=nothing)
+    # dependencies: (space, quadrature, alloc)
+    # bindings: (face, point, field, face_around, node, component)
+    # Node and component loops as in generate_matrix_assembly_template: the element vector of
+    # a field is a (C, nnodes) array, whose column-major linear index is the local DOF, if a
+    # field has several components, and the nnodes vector otherwise.
     (space, quadrature, alloc) = dependencies
-    (face, point, field_symbol, face_around_symbol, dof) = bindings
-    # v = last_symbol(expr_L)
+    (face, point, field_symbol, face_around_symbol, node, component) = bindings
 
     nfields = length(field_n_faces_around)
 
     max_face_around = max(field_n_faces_around...)
 
     field_n_faces_around = :(($(field_n_faces_around...), ))
-    field_ndofs = :(($(field_ndofs...), ))
+    field_tuple(i) = :(($(map(layout -> layout[i],field_dof_layouts)...), ))
+    field_ncomponents, field_nnodes = map(field_tuple,(1,2))
+    alloc_dims, entry, element_values = if has_tensor_dofs(field_dof_layouts)
+        ((:($field_ncomponents[$field_symbol]), :($field_nnodes[$field_symbol])), (component, node),
+            :(GT.element_vector(be[$face_around_symbol, $field_symbol])))
+    else
+        ((:($field_nnodes[$field_symbol]),), (node,), :(be[$face_around_symbol, $field_symbol]))
+    end
+    point_loop = :(for $point in 1:$npoints
+        for $field_symbol in 1:$nfields
+            n_faces_around = $field_n_faces_around[$field_symbol]
+            for $face_around_symbol in 1:n_faces_around
+                ncomponents = $field_ncomponents[$field_symbol]
+                nnodes = $field_nnodes[$field_symbol]
+                for $node in 1:nnodes
+                    for $component in 1:ncomponents
+                        $(integrand_statements(term)...)
+                        be[$face_around_symbol, $field_symbol][$(entry...)] += v
+                    end
+                end
+            end
+        end
+    end)
 
     domain_data_expr = :(domain_integration_data(GT.domain($quadrature)))
     scalar_type_expr = scalar_type === nothing ? :(eltype($alloc)) : scalar_type
@@ -2432,7 +3022,7 @@ function generate_vector_assembly_template(term, field_n_faces_around, dependenc
             for $face_around_symbol in 1:n_faces_around_init
                 var_str_init = "be_for_$($field_symbol)_$($face_around_symbol)"
                 be[$face_around_symbol, $field_symbol] = 
-                    alloc_zeros(var_str_init, T, $field_ndofs[$field_symbol])
+                    alloc_zeros(var_str_init, T, $(alloc_dims...))
             end
         end
 
@@ -2444,23 +3034,12 @@ function generate_vector_assembly_template(term, field_n_faces_around, dependenc
                 end
             end
 
-            for $point in 1:$npoints
-                for $field_symbol in 1:$nfields
-                    n_faces_around = $field_n_faces_around[$field_symbol]
-                    for $face_around_symbol in 1:n_faces_around
-                        ndofs = $field_ndofs[$field_symbol]
-                        for $dof in 1:ndofs
-                            v = $term
-                            be[$face_around_symbol, $field_symbol][$dof] += v
-                        end
-                    end
-                end
-            end
+            $point_loop
 
             for $field_symbol in 1:$nfields
                 n_faces_around_contribute = $field_n_faces_around[$field_symbol]
                 for $face_around_symbol in 1:n_faces_around_contribute
-                    GT.contribute!($alloc,be[$face_around_symbol, $field_symbol],
+                    GT.contribute!($alloc,$element_values,
                                         $dofs,
                                         $field_symbol)
                 end

@@ -1867,6 +1867,33 @@ function reference_spaces(space::LagrangeMeshSpace)
     ctype_to_reffe
 end
 
+# Local DOF layout of a component-major tensor-valued Lagrange space: (number of components C,
+# number of nodes), with local DOF (node-1)*C + component (shape_functions: nodes outer,
+# components inner). Nothing for scalar and node-major spaces (assembled with one component
+# per node, the node being the local DOF) and for mesh spaces whose reference spaces differ
+# in layout.
+function tensor_dof_layout(fe::LagrangeFaceSpace)
+    s = tensor_size(fe)
+    s === :scalar && return nothing
+    major(fe) === :component || return nothing
+    (Int(prod(s)),Int(num_nodes(fe)))
+end
+
+function tensor_dof_layout(space::LagrangeMeshSpace)
+    tensor_size(space) === :scalar && return nothing
+    layouts = map(tensor_dof_layout,reference_spaces(space))
+    layout = first(layouts)
+    all(==(layout),layouts) ? layout : nothing
+end
+
+tensor_dof_layout(space) = nothing
+
+# Whether the shape functions of a tensor-valued Lagrange mesh space are products s_node(x) e_c
+# of the scalar Lagrange basis and the unit tensors (lagrange_scalar_shape_functions).
+has_lagrange_scalar_basis(space::LagrangeMeshSpace) =
+    all(fe -> lagrange_scalar_shape_functions(fe) !== nothing, reference_spaces(space))
+has_lagrange_scalar_basis(space) = false
+
 function num_nodes(a::LagrangeMeshSpace)
     ndofs = num_free_dofs(a) + num_dirichlet_dofs(a)
     if tensor_size(a) === :scalar

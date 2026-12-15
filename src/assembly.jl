@@ -1339,13 +1339,11 @@ end
 
 # Generated literal calls carry their selected field's capacity and base, so
 # neither field IDs nor a runtime mask/metadata lookup is needed for scatter.
+# A whole block is a component block with strides (1, nrows) (eight-argument method below).
 @inline function contribute_element_block!(malloc::MatrixAllocation,vals,face::Integer,
         base::Integer,nrows::Integer,ncols::Integer)
     base == -1 && return nothing
-    alloc = element_csc_matrix_storage(malloc.allocation)
-    cache = element_csc_single_domain_cache(alloc)
-    contribute_element_csc_block!(alloc.nzval,cache.positions,vals,face,Int(base),(Int(nrows),Int(ncols)))
-    nothing
+    contribute_element_block!(malloc,vals,face,base,nrows,ncols,1,nrows)
 end
 
 # Preserve contiguous linear addressing for ordinary CPU matrices. Device arrays
@@ -1355,18 +1353,101 @@ end
 @inline element_csc_position(positions::AbstractMatrix,entry,face) = @inbounds positions[entry,face]
 @inline element_csc_position(positions::Matrix,entry,face) = @inbounds positions[entry]
 
-@inline function contribute_element_csc_block!(nzval,positions,vals,face,base,shape)
-    # Generated callers supply valid one-based values and a precomputed layout.
+# The scatter loop of every element CSC contribution: values[i,j] goes to the packed entry
+# base + 1 + (i-1)*row_stride + (j-1)*col_stride of the face's positions, with plain
+# (Val(false)) or atomic (Val(true)) additions. A whole block of a field pair has strides
+# (1, rows of the packed block); a component block of a tensor-valued field has larger
+# strides (see the eleven-argument contribute_element!). Generated callers supply valid
+# one-based values and a precomputed layout. Zero values (e.g. the structural zeros between
+# the components of tensor-valued fields, field_dof_layouts) are skipped.
+@inline function element_csc_scatter!(nzval,positions,vals,face,base,strides,atomic::Val)
     position_base = element_csc_position_base(positions,face,base)
-    indices = LinearIndices(shape)
+    row_stride,col_stride = strides
     @inbounds for j in axes(vals,2), i in axes(vals,1)
-        p = element_csc_position(positions,position_base+indices[i,j],face)
-        if p != 0
-            nzval[p] += vals[i,j]
+        p = element_csc_position(positions,position_base+1+(i-1)*row_stride+(j-1)*col_stride,face)
+        v = vals[i,j]
+        if p != 0 && !iszero(v)
+            element_csc_add!(nzval,p,v,atomic)
         end
     end
     nothing
 end
+
+# Inherit the caller's @inbounds (Atomix checks bounds unless it is inbounds).
+Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{false}) = (nzval[p] += v; nothing)
+Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{true}) =
+    (Atomix.@atomic :monotonic nzval[p] += v; nothing)
+
+@inline contribute_element_csc_block!(nzval,positions,vals,face,base,shape) =
+    element_csc_scatter!(nzval,positions,vals,face,base,(1,shape[1]),Val(false))
+
+# Component blocks of tensor-valued fields. The DOFs of a field with C components are
+# ordered dof = (node-1)*C + component, and with element CSC the matrix templates accumulate
+# one nodes x nodes block per (test, trial) component pair. The packed entries of block
+# (ci,cj) are strided: row node i and column node j are at
+# base + 1 + (i-1)*row_stride + (j-1)*col_stride, with the component offsets in base,
+# row_stride = C_i and col_stride = C_j * (rows of the field-pair block).
+@inline function contribute_element!(malloc::MatrixAllocation,vals,field_i,field_j,
+        face::Integer,side_i::Integer,side_j::Integer,
+        component_i::Integer,component_j::Integer,ncomponents_i::Integer,ncomponents_j::Integer)
+    contribute_element!(malloc.allocation,vals,field_i,field_j,face,side_i,side_j,
+        component_i,component_j,ncomponents_i,ncomponents_j)
+    nothing
+end
+
+@inline function contribute_element!(alloc::MonolithicAssemblyAllocation,vals,
+        field_i,field_j,face,side_i,side_j,component_i,component_j,ncomponents_i,ncomponents_j)
+    if alloc.block_mask[field_i,field_j]
+        contribute_element!(alloc.allocation,vals,field_i,field_j,face,side_i,side_j,
+            component_i,component_j,ncomponents_i,ncomponents_j)
+    end
+    nothing
+end
+
+@inline function contribute_element!(alloc::Union{ElementCSCMatrixAllocation,ElementCSCDomainAllocation},vals,
+        field_i,field_j,face,side_i,side_j,component_i,component_j,ncomponents_i,ncomponents_j)
+    cache = element_csc_single_domain_cache(alloc)
+    layout = element_csc_component_block_layout(cache,field_i,field_j,side_i,side_j,
+        component_i,component_j,ncomponents_i,ncomponents_j)
+    layout === nothing && return nothing
+    base,strides = layout
+    contribute_element_csc_strided_block!(alloc.nzval,cache.positions,vals,face,base,strides)
+    nothing
+end
+
+function element_csc_component_block_layout(cache,field_i,field_j,side_i,side_j,
+        component_i,component_j,ncomponents_i,ncomponents_j)
+    base = element_csc_contribution_base(cache,field_i,field_j,side_i,side_j)
+    base == -1 && return nothing
+    nrows = Int(cache.block_sizes[1,field_i,field_j])
+    component_block_layout(base,nrows,Int(component_i),Int(component_j),
+        Int(ncomponents_i),Int(ncomponents_j))
+end
+
+# Base and (row, column) strides of component block (ci,cj) in a packed field-pair block
+# with base `base` and `nrows` rows. Also used at code generation
+# (substitute_element_csc_contribution_bases).
+component_block_layout(base,nrows,ci,cj,nci,ncj) = (base + (ci-1) + (cj-1)*nrows,(nci,ncj*nrows))
+
+"""
+    contribute_element_block!(alloc::MatrixAllocation, values, element, base, nrows, ncols, row_stride, col_stride)
+
+Prepared contribution of a component block (see the eleven-argument
+`contribute_element!`): `values[i,j]` goes to the packed entry
+`base + 1 + (i-1)*row_stride + (j-1)*col_stride`. `nrows` and `ncols` are
+the block dimensions.
+"""
+@inline function contribute_element_block!(malloc::MatrixAllocation,vals,face::Integer,
+        base::Integer,nrows::Integer,ncols::Integer,row_stride::Integer,col_stride::Integer)
+    alloc = element_csc_matrix_storage(malloc.allocation)
+    cache = element_csc_single_domain_cache(alloc)
+    contribute_element_csc_strided_block!(alloc.nzval,cache.positions,vals,face,Int(base),
+        (Int(row_stride),Int(col_stride)))
+    nothing
+end
+
+@inline contribute_element_csc_strided_block!(nzval,positions,vals,face,base,strides) =
+    element_csc_scatter!(nzval,positions,vals,face,base,strides,Val(false))
 
 """
     contribute_element_atomic!(alloc::MatrixAllocation, values, field_i, field_j, element, side_i=1, side_j=1)
@@ -1407,6 +1488,8 @@ and row/column capacities use the existing zero-based block layout.
 """
 @inline function contribute_element_block_atomic!(malloc::MatrixAllocation,vals,face::Integer,
         base::Integer,nrows::Integer,ncols::Integer)
+    # Not forwarded to the eight-argument method (unlike contribute_element_block!): the CUDA
+    # extension specializes contribute_element_csc_block_atomic! for device position tables.
     base == -1 && return nothing
     alloc = element_csc_matrix_storage(malloc.allocation)
     cache = element_csc_single_domain_cache(alloc)
@@ -1418,17 +1501,48 @@ end
 # Buffer-only kernel primitive: no allocation wrapper argument or aggregate
 # return slot. Callers handle disabled blocks (base == -1). Inlining also
 # avoids materializing the array descriptors at a device call boundary.
-@inline function contribute_element_csc_block_atomic!(nzval,positions,vals,face,base,shape)
-    position_base = element_csc_position_base(positions,face,base)
-    indices = LinearIndices(shape)
-    @inbounds for j in axes(vals,2), i in axes(vals,1)
-        p = element_csc_position(positions,position_base+indices[i,j],face)
-        if p != 0
-            Atomix.@atomic :monotonic nzval[p] += vals[i,j]
-        end
+@inline contribute_element_csc_block_atomic!(nzval,positions,vals,face,base,shape) =
+    element_csc_scatter!(nzval,positions,vals,face,base,(1,shape[1]),Val(true))
+
+@inline function contribute_element_atomic!(malloc::MatrixAllocation,vals,field_i,field_j,
+        face::Integer,side_i::Integer,side_j::Integer,
+        component_i::Integer,component_j::Integer,ncomponents_i::Integer,ncomponents_j::Integer)
+    contribute_element_atomic!(malloc.allocation,vals,field_i,field_j,face,side_i,side_j,
+        component_i,component_j,ncomponents_i,ncomponents_j)
+    nothing
+end
+
+@inline function contribute_element_atomic!(alloc::MonolithicAssemblyAllocation,vals,
+        field_i,field_j,face,side_i,side_j,component_i,component_j,ncomponents_i,ncomponents_j)
+    if alloc.block_mask[field_i,field_j]
+        contribute_element_atomic!(alloc.allocation,vals,field_i,field_j,face,side_i,side_j,
+            component_i,component_j,ncomponents_i,ncomponents_j)
     end
     nothing
 end
+
+@inline function contribute_element_atomic!(alloc::Union{ElementCSCMatrixAllocation,ElementCSCDomainAllocation},vals,
+        field_i,field_j,face,side_i,side_j,component_i,component_j,ncomponents_i,ncomponents_j)
+    cache = element_csc_single_domain_cache(alloc)
+    layout = element_csc_component_block_layout(cache,field_i,field_j,side_i,side_j,
+        component_i,component_j,ncomponents_i,ncomponents_j)
+    layout === nothing && return nothing
+    base,strides = layout
+    contribute_element_csc_strided_block_atomic!(alloc.nzval,cache.positions,vals,face,base,strides)
+    nothing
+end
+
+@inline function contribute_element_block_atomic!(malloc::MatrixAllocation,vals,face::Integer,
+        base::Integer,nrows::Integer,ncols::Integer,row_stride::Integer,col_stride::Integer)
+    alloc = element_csc_matrix_storage(malloc.allocation)
+    cache = element_csc_single_domain_cache(alloc)
+    contribute_element_csc_strided_block_atomic!(alloc.nzval,cache.positions,vals,face,Int(base),
+        (Int(row_stride),Int(col_stride)))
+    nothing
+end
+
+@inline contribute_element_csc_strided_block_atomic!(nzval,positions,vals,face,base,strides) =
+    element_csc_scatter!(nzval,positions,vals,face,base,strides,Val(true))
 
 # The original six-argument coordinate interface remains on the parent.
 function contribute!(alloc::ElementCSCMatrixAllocation,v,i,j,field_i,field_j)

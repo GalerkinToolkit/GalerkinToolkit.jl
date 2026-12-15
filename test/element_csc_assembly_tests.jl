@@ -738,13 +738,13 @@ end
     skeleton = GT.skeleton(mesh)
     Vdg = GT.lagrange_space(omega,1;continuous=Val(false))
     alloc = GT.allocate_matrix(Float64,Vdg,Vdg,skeleton;assembly_method)
-    bindings = (:element,:point,:field_j,:field_i,:side_j,:side_i,:j,:i)
+    bindings = (:element,:point,:field_j,:field_i,:side_j,:side_i,:j,:i,:cj,:ci)
     dependencies = (:U,:V,:Q,:alloc)
     values = :(be[side_i,side_j,field_i,field_j])
     call = GT.matrix_contribution_expr(GT.element_csc_domain(alloc,1),values,
         (Vdg,Vdg,GT.measure(skeleton,2)),dependencies,bindings)
     body = GT.generate_matrix_assembly_template(:(1.0),[2],[2],dependencies,bindings;
-        npoints=1,field_ndofs_trial=[4],field_ndofs_test=[4],scalar_type=Float64,contribution=call)
+        npoints=1,field_dof_layouts_trial=[(1,4)],field_dof_layouts_test=[(1,4)],scalar_type=Float64,contribution=call)
     expr = GT.ast_optimize_with_options(body,Set([:point]),nothing)
     calls = contribution_calls(expr,"GT.contribute_element!")
     @test length(calls) == 4
@@ -886,6 +886,49 @@ end
         end
         @test Matrix(A) ≈ expected rtol=1e-12 atol=1e-13
     end
+end
+
+@testset "Component element blocks of tensor-valued fields" begin
+    # One element block per pair of components iff that drops or shares a component block,
+    # or the node loops are unrolled; a field pair whose blocks are all dropped (the
+    # pressure-pressure pair) does not count.
+    mesh = GT.cartesian_mesh((0,1,0,1),(1,1);simplexify=false)
+    omega = GT.interior(mesh)
+    dx = GT.measure(omega,4)
+    jac = ForwardDiff.jacobian
+    sym(u,x) = (jac(u,x)+transpose(jac(u,x)))/2
+    laplacian = (u,v) -> GT.∫(x->jac(u,x)⋅jac(v,x),dx)
+    elasticity = (u,v) -> GT.∫(x->2*sym(u,x)⋅sym(v,x)+tr(jac(u,x))*tr(jac(v,x)),dx)
+    coefficient = GT.analytical_field(x->1+x[1],omega)
+    weighted = (u,v) -> GT.∫(x->(coefficient(x)*jac(v,x))⋅jac(u,x),dx)
+    stokes = ((u,p),(v,q)) -> GT.∫(x->2*sym(u,x)⋅sym(v,x)-tr(jac(v,x))*p(x)+q(x)*tr(jac(u,x)),dx)
+    vector_space(k) = GT.lagrange_space(omega,k;tensor_size=Val((2,)))
+    function element_scatters(a,V)
+        integral = a(GT.form_argument_quantity(V,2),GT.form_argument_quantity(V,1))
+        contribution = only(GT.contributions(integral))
+        alloc = GT.allocate_matrix(Float64,V,V,omega;assembly_method)
+        argument = GT.matrix_assembly_contribution_allocation(alloc,1)
+        expr = GT.expression(GT.optimize(GT.write_assemble_matrix(contribution,V,V;allocation=argument)))
+        length(contribution_calls(expr,"GT.contribute_element_block!"))
+    end
+    csc = (;matrix=GT.monolithic_assembly(GT.csc_assembly()))
+    # Vector Laplacian: the two diagonal blocks share one block, also with a coefficient
+    # (the call on the masked component entries is expanded: expand_tensor_call).
+    @test element_scatters(laplacian,vector_space(3)) == 2
+    @test element_scatters(weighted,vector_space(3)) == 2
+    W = vector_space(3)
+    @test GT.assemble_matrix(weighted,Float64,W,W) ≈ GT.assemble_matrix(weighted,Float64,W,W;assembly_method=csc)
+    # Elasticity couples all components: one element matrix for Q3 (16 nodes), four
+    # component blocks for Q1 (4 nodes, unrolled node loops).
+    @test element_scatters(elasticity,vector_space(3)) == 1
+    V = vector_space(1)
+    @test element_scatters(elasticity,V) == 4
+    @test GT.assemble_matrix(elasticity,Float64,V,V) ≈ GT.assemble_matrix(elasticity,Float64,V,V;assembly_method=csc)
+    # Stokes with dense velocity blocks (symmetric gradient): one element matrix per field
+    # pair; the dropped pressure-pressure pair does not count.
+    X = GT.cartesian_product(vector_space(3),GT.lagrange_space(omega,2))
+    @test element_scatters(stokes,X) == 3
+    @test GT.assemble_matrix(stokes,Float64,X,X) ≈ GT.assemble_matrix(stokes,Float64,X,X;assembly_method=csc)
 end
 
 end

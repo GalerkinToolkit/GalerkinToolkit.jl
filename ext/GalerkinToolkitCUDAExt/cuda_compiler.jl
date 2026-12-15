@@ -27,8 +27,9 @@ cuda_scratch_shape(dims::Integer...) = Val(Tuple(Int.(dims)))
     isbitstype(T) || return :(throw(ArgumentError("CUDA assembly scratch requires an isbits element type")))
     bytes = Base.aligned_sizeof(T)*prod(S)
     alignment = Base.datatype_alignment(T)
-    # Align matrix bases for vectorized accesses to adjacent entries.
-    length(S) == 2 && (alignment = max(alignment,16))
+    # Align matrix bases for vectorized accesses to adjacent entries (also element matrices
+    # with node and component dimensions, GT.field_dof_layouts).
+    length(S) in (2,4) && (alignment = max(alignment,16))
     # Raw stack storage avoids the zeroing emitted for MArray allocations. The
     # lifetime starts here and lasts through the inlined caller's use of the buffer.
     pointer_type, lifetime_start = VERSION < v"1.11" ? ("i8*", "llvm.lifetime.start.p0i8") :
@@ -46,6 +47,11 @@ cuda_scratch_shape(dims::Integer...) = Val(Tuple(Int.(dims)))
         CUDAThreadLocalArray{$T,$(length(S)),$S}(ptr)
     end
 end
+
+# Element matrices with node and component dimensions (GT.field_dof_layouts) as DOF-indexed matrices: the
+# same storage with a 2-D static shape (column-major, so the linear order is unchanged).
+@inline GT.element_matrix(a::CUDAThreadLocalArray{T,4,S}) where {T,S} =
+    CUDAThreadLocalArray{T,2,(S[1]*S[2],S[3]*S[4])}(a.ptr)
 
 @inline function local_zeros(::Type{T},shape::Val) where T
     array = local_scratch(T,shape)
@@ -257,6 +263,17 @@ function ast_cuda_contributions(node,index_type)
             shape = Val(dims)
             return GT.ast_call(GT.ast_leaf(cuda_contribute_element_block_atomic!),alloc,values,face,base,
                 GT.ast_leaf(shape),GT.ast_leaf(index_type))
+        end
+    end
+    # Component block of a tensor-valued field: strided packed entries.
+    if GT.ast_is_call(node) && length(children) == 9 &&
+            GT.ast_leaf_value(first(children)) == :(GT.contribute_element_block_atomic!)
+        _,alloc,values,face,base,rows,cols,row_stride,col_stride = children
+        dims = (GT.ast_leaf_value(rows),GT.ast_leaf_value(cols))
+        strides = (GT.ast_leaf_value(row_stride),GT.ast_leaf_value(col_stride))
+        if all(d -> d isa Integer,(dims...,strides...))
+            return GT.ast_call(GT.ast_leaf(cuda_contribute_element_block_atomic!),alloc,values,face,base,
+                GT.ast_leaf(Val(dims)),GT.ast_leaf(Val(strides)),GT.ast_leaf(index_type))
         end
     end
     GT.ast_replace_children(node,map(child->ast_cuda_contributions(child,index_type),children)...)

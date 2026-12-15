@@ -7,7 +7,7 @@ import ForwardDiff
 import GalerkinToolkit as GT
 
 function compile_term(term, parameters...; arguments=parameters, forbidden_accessors=(), hoist=false)
-    term = GT.lambda_term(term,:face,:point,:dof,:field,:face_around)
+    term = GT.lambda_term(term,:face,:point,:node,:field,:face_around)
     term = GT.parametrize(term,parameters...)
     term,data = GT.capture(term)
     expr = GT.expression(term)
@@ -182,7 +182,8 @@ end
         for func in (GT.value,ForwardDiff.gradient)
             deps = (GT.leaf_term(func;is_compile_constant=true),GT.leaf_term(V),GT.leaf_term(dom),
                 GT.leaf_term(:face),GT.leaf_term(1;is_compile_constant=true),GT.leaf_term(:field),
-                GT.leaf_term(:dof),GT.leaf_term(1;is_compile_constant=true),GT.leaf_term(:face_around))
+                GT.leaf_term(1;is_compile_constant=true),GT.leaf_term(:face_around),
+                GT.leaf_term(:node),GT.leaf_term(:component))
             parent = GT.FormArgumentTerm(deps,2,reference,:interior)
             term = GT.TabulatedTerm(parent,GT.leaf_term(Q),GT.leaf_term(:point))
             shape = compile_term(term,Q,V;
@@ -236,6 +237,72 @@ end
         @test Base.invokelatest(kernel,1,1) ≈ weights(1)
 
     end
+end
+
+@testset "Masked entries of tensor-valued form arguments" begin
+    # The value or Jacobian of a tensor-valued Lagrange form argument (TensorLagrangeTerm)
+    # and its masked scalar entries (tensor_lagrange_entries) agree for every node,
+    # component and point, also when the field mask is false.
+    mesh = GT.cartesian_mesh((0,2,0,3),(2,1);boundary=false)
+    mesh = GT.replace_node_coordinates(mesh,
+        [SVector(x[1]+0.2x[2],x[2]+0.1x[1]*x[2]) for x in GT.node_coordinates(mesh)])
+    dom = GT.interior(mesh)
+    Q = GT.quadrature(dom,2)
+    npoints = GT.num_points(only(GT.reference_quadratures(Q)))
+    function compile(term,parameters...)
+        term = GT.lambda_term(term,:face,:point,:node,:component,:field,:face_around)
+        term,data = GT.capture(GT.parametrize(term,parameters...))
+        f = GT.evaluate(GT.expression(term),data)
+        Base.invokelatest(f,parameters...)
+    end
+    # Two components (= number of dimensions) and three (Jacobian not square).
+    for (C,k) in ((2,1),(3,2)), func in (GT.value,ForwardDiff.jacobian)
+        V = GT.lagrange_space(dom,k;tensor_size=Val((C,)))
+        nnodes = div(GT.num_dofs(only(GT.reference_spaces(V))),C)
+        deps = (GT.leaf_term(func;is_compile_constant=true),GT.leaf_term(V),GT.leaf_term(dom),
+            GT.leaf_term(:face),GT.leaf_term(1;is_compile_constant=true),GT.leaf_term(:field),
+            GT.leaf_term(1;is_compile_constant=true),GT.leaf_term(:face_around),
+            GT.leaf_term(:node),GT.leaf_term(:component))
+        parent = GT.FormArgumentTerm(deps,2,false,:interior)
+        term = GT.tensor_lagrange_term(GT.TabulatedTerm(parent,GT.leaf_term(Q),GT.leaf_term(:point)))
+        @test term isa GT.TensorLagrangeTerm
+        entries = GT.tensor_lagrange_entries(term)
+        @test size(entries) == size(GT.prototype(term))
+        dense = compile(term,Q,V)
+        compiled = map(entry -> compile(entry,Q,V),entries)
+        for face in 1:2, point in 1:npoints, node in 1:nnodes, component in 1:C, field in (1,2)
+            A = Base.invokelatest(dense,face,point,node,component,field,1)
+            @test all(i -> Base.invokelatest(compiled[i],face,point,node,component,field,1) == A[i],
+                eachindex(A))
+            @test iszero(A) == (field == 2)
+        end
+    end
+end
+
+@testset "Complex coefficients of tensor-valued form arguments" begin
+    # The expansion into masked entries keeps Julia's semantics for complex values: dot
+    # conjugates its first argument, and real and imag apply to the coefficient.
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,2)
+    V = GT.lagrange_space(Ω,1;tensor_size=Val((2,)))
+    c = 1.0 + 2.0im
+    w = GT.analytical_field(x -> SVector(1.0+x[2],-3.0),Ω)
+    J = ForwardDiff.jacobian
+    A0 = GT.assemble_matrix((u,v) -> GT.∫(x -> J(u,x)⋅J(v,x),dΩ),Float64,V,V)
+    M0 = GT.assemble_matrix((u,v) -> GT.∫(x -> u(x)⋅v(x),dΩ),Float64,V,V)
+    b0 = GT.assemble_vector(v -> GT.∫(x -> v(x)⋅w(x),dΩ),Float64,V)
+    matrix_cases = (
+        ((u,v) -> GT.∫(x -> (c*J(u,x))⋅J(v,x),dΩ),conj(c)*A0),
+        ((u,v) -> GT.∫(x -> J(u,x)⋅(c*J(v,x)),dΩ),c*A0),
+        ((u,v) -> GT.∫(x -> conj(c*J(u,x))⋅J(v,x),dΩ),c*A0),
+        ((u,v) -> GT.∫(x -> real(c*J(u,x))⋅J(v,x),dΩ),real(c)*A0),
+        ((u,v) -> GT.∫(x -> imag(c*J(u,x))⋅J(v,x),dΩ),imag(c)*A0),
+        ((u,v) -> GT.∫(x -> (c*u(x))⋅v(x),dΩ),conj(c)*M0))
+    for (a,expected) in matrix_cases
+        @test GT.assemble_matrix(a,ComplexF64,V,V) ≈ expected
+    end
+    @test GT.assemble_vector(v -> GT.∫(x -> (c*v(x))⋅w(x),dΩ),ComplexF64,V) ≈ conj(c)*b0
 end
 
 @testset "User matrix assembly and shared integration data" begin
@@ -362,7 +429,8 @@ end
     Q = GT.quadrature(contribution)
     matrix_term = GT.write_assemble_matrix(contribution,trial,test)
     @test GT.bindings(matrix_term) == (:alloc,:domain_face,:point,:field_2,:field_1,
-        :face_around_2,:face_around_1,:dof_2,:dof_1)
+        :face_around_2,:face_around_1,
+        :dof_2_node,:dof_1_node,:dof_2_component,:dof_1_component)
 
     # The bounds must follow each field rather than the largest field.
     expected = zeros(GT.num_free_dofs(test),GT.num_free_dofs(trial))

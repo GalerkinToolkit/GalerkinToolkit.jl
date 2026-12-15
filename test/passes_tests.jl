@@ -360,6 +360,22 @@ end
 # new_expr
 
 
+
+@testset "Constant folding of masked entries" begin
+    fold(ex) = GT.ast_constant_folding(Base.remove_linenums!(ex))
+    # Field and component masks of tensor_lagrange_entries with literal loop indices.
+    @test fold(:(ifelse((1 == 1) & (1 == 1) & (1 == 2), g[1], zero(g[1])))) == :(zero(g[1]))
+    @test fold(:(ifelse((1 == 1) & (2 == 2) & (3 == 3), g[1], zero(g[1])))) == :(g[1])
+    # A runtime face-around mask remains.
+    @test fold(:(ifelse((s == t[f]) & (1 == 1) & (2 == 2), g[1], zero(g[1])))) ==
+        :(ifelse(s == t[f], g[1], zero(g[1])))
+    @test fold(:((s == t[f]) & (1 == 2))) == false
+    # Zero numerators and entries of zero arrays.
+    @test fold(:(zero(a) / 2)) == :(zero(a / 2))
+    @test fold(:(zero(a)[2])) == :(zero(a[2]))
+    @test fold(:(x / zero(a))) == :(x / zero(a))
+end
+
 end # module
 
 

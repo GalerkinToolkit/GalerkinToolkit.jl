@@ -2042,6 +2042,9 @@ function ast_constant_folding(ast)
                 return nothing
             elseif ast_is_incremental(node) && is_zero(args[2])
                 return nothing
+            elseif ast_is_index(node) && !is_lhs && is_zero(args[1])
+                # An entry of a zero array (e.g. a masked tensor) is zero.
+                return ast_call(ast_leaf(:zero),ast_index(get_zero_proto(args[1]),args[2:end]...))
             elseif ast_is_index(node) && ast_is_number(args[2]) # assuming that the explicit array is 1d\
                 index = ast_leaf_value(args[2])
                 if (ast_is_iterable(args[1]))
@@ -2063,6 +2066,16 @@ function ast_constant_folding(ast)
                     elseif args[2] == false
                         return args[4]
                     end
+                elseif args[1] == ast_leaf(:&) && length(args) >= 3 && any(ast_is_bool,args[2:end])
+                    # Masks of form arguments (written with &, not &&: no branch, and a call
+                    # that the passes and terms handle like any other).
+                    any(x -> x === false,args[2:end]) && return false
+                    rest = filter(x -> x !== true,args[2:end])
+                    isempty(rest) && return true
+                    length(rest) == 1 && return rest[1]
+                    return ast_call(args[1],rest...)
+                elseif (args[1] == ast_leaf(:/) || args[1] == ast_leaf(/)) && length(args) == 3 && is_zero(args[2])
+                    return ast_call(ast_leaf(:zero),ast_call(args[1],get_zero_proto(args[2]),args[3]))
                 elseif length(args) == 2 && (args[1] in single_arg_functions) && is_zero(args[2])
                     return ast_call(ast_leaf(:zero),  ast_call(args[1], get_zero_proto(args[2]) ) )
                 elseif length(args) > 2 && (args[1] in multiple_arg_functions_any) && any(is_zero, args[2:end])
@@ -2097,10 +2110,6 @@ function ast_constant_folding(ast)
                     elseif is_zero(args[3])
                         return args[2]
                     end
-                end
-            elseif head == ast_leaf(:(&&))
-                if all(x -> ast_is_bool(x), args)
-                    return all(ast_leaf_value, args)
                 end
             end
             return ast_expr(head, args...) 
@@ -3143,4 +3152,170 @@ function ast_resolve_function(node)
     nothing
 end
 
+
+# Element blocks of the matrix templates: arrays allocated with alloc_zeros and contributed
+# with GT.contribute_element!, directly or through a view m = GT.element_matrix(block). For
+# element CSC assembly, whose sparsity pattern does not depend on the contributions:
+# - blocks that no statement increments hold zeros only (e.g. the pressure-pressure block
+#   of a Stokes form) and are dropped: not allocated, cleared or contributed;
+# - blocks incremented by the same statements (same loops, indices and values, e.g. the
+#   diagonal component blocks of a vector Laplacian) are merged into the first of them,
+#   which is then contributed in place of each. Equal value symbols mean equal values
+#   because the optimized body defines each symbol once and shares common subexpressions
+#   (ast_optimize). Only blocks allocated once and contributed without a view are merged.
+# Blocks with any other use stay unchanged. Returns the new AST and the number of blocks
+# dropped or merged.
+function ast_reduce_element_blocks(ast)
+    contribute_callee = ast_leaf(:(GT.contribute_element!))
+    view_callee = ast_leaf(:(GT.element_matrix))
+    fill_callees = (ast_leaf(:fill!),ast_leaf(fill!))
+    is_call_to(node,callees) = ast_is_call(node) && ast_children(node)[1] in callees
+    allocated = Set()
+    views = Dict() # view => block
+    function find_definitions(node)
+        ast_is_leaf(node) && return
+        if ast_is_definition(node) && ast_is_leaf(ast_lhs(node))
+            rhs = ast_rhs(node)
+            if ast_is_alloc(rhs)
+                push!(allocated,ast_lhs(node))
+            elseif is_call_to(rhs,(view_callee,)) && length(ast_children(rhs)) == 2 &&
+                    ast_is_leaf(ast_children(rhs)[2])
+                views[ast_lhs(node)] = ast_children(rhs)[2]
+            end
+        end
+        foreach(find_definitions,ast_children(node))
+    end
+    find_definitions(ast)
+    filter!(p -> p.second in allocated,views)
+    block_of(t) = !ast_is_leaf(t) ? nothing : t in allocated ? t : get(views,t,nothing)
+    is_definition(node) = ast_is_definition(node) && block_of(ast_lhs(node)) !== nothing
+    is_fill(node) = is_call_to(node,fill_callees) && length(ast_children(node)) == 3 &&
+        block_of(ast_children(node)[2]) !== nothing
+    is_contribution(node) = is_call_to(node,(contribute_callee,)) && length(ast_children(node)) >= 3 &&
+        block_of(ast_children(node)[3]) !== nothing
+    is_increment(node) = ast_is_incremental(node) && ast_is_index(ast_lhs(node)) &&
+        block_of(ast_children(ast_lhs(node))[1]) !== nothing
+    contributed = Any[] # in order of appearance
+    direct = Set() # contributed without a view
+    increments = Dict() # block => [(enclosing loops, indices, value)]
+    nallocations = Dict()
+    viewed, other = Set(), Set()
+    loop_path = Any[]
+    function scan(node)
+        if ast_is_leaf(node)
+            block = block_of(node)
+            block === nothing || push!(other,block)
+            return
+        end
+        children = ast_children(node)
+        if is_definition(node)
+            lhs,rhs = ast_lhs(node),ast_rhs(node)
+            if lhs in allocated && ast_is_alloc(rhs)
+                nallocations[lhs] = get(nallocations,lhs,0) + 1
+            elseif haskey(views,lhs) && is_call_to(rhs,(view_callee,))
+                push!(viewed,views[lhs]) # uses of the view count for its block
+            else
+                push!(other,block_of(lhs))
+                scan(rhs)
+            end
+        elseif is_contribution(node)
+            block = block_of(children[3])
+            block in contributed || push!(contributed,block)
+            children[3] in allocated && push!(direct,block)
+            foreach(scan,children[[1;2;4:end]])
+        elseif is_fill(node)
+            scan(children[3])
+        elseif is_increment(node)
+            array,indices... = ast_children(ast_lhs(node))
+            push!(get!(() -> Any[],increments,block_of(array)),(copy(loop_path),indices,ast_rhs(node)))
+            foreach(scan,indices)
+            scan(ast_rhs(node))
+        elseif ast_is_loop(node)
+            push!(loop_path,objectid(node))
+            foreach(scan,children)
+            pop!(loop_path)
+        else
+            foreach(scan,children)
+        end
+    end
+    scan(ast)
+    dropped = Set(block for block in contributed if !haskey(increments,block) && !(block in other))
+    replacement = Dict() # merged block => block contributed in its place
+    representative = Dict() # increments => block
+    for block in contributed
+        mergeable = block in direct && !(block in viewed) && !(block in other) &&
+            get(nallocations,block,0) == 1 && haskey(increments,block)
+        mergeable || continue
+        signature = increments[block]
+        if haskey(representative,signature)
+            replacement[block] = representative[signature]
+        else
+            representative[signature] = block
+        end
+    end
+    nreduced = length(dropped) + length(replacement)
+    nreduced == 0 && return ast,0
+    removed(t) = (block = block_of(t)) !== nothing && (block in dropped || haskey(replacement,block))
+    function rewrite(node)
+        ast_is_leaf(node) && return node
+        children = ast_children(node)
+        if (is_definition(node) && removed(ast_lhs(node))) || (is_fill(node) && removed(children[2])) ||
+                (is_increment(node) && removed(ast_children(ast_lhs(node))[1]))
+            return nothing # allocation, view, clearing or increment
+        elseif is_contribution(node)
+            block = block_of(children[3])
+            block in dropped && return nothing
+            if haskey(replacement,block)
+                new_children = collect(children)
+                new_children[3] = replacement[block]
+                return ast_replace_children(node,new_children...)
+            end
+        end
+        new_children = map(rewrite,children)
+        if ast_is_block(node)
+            new_children = filter(x -> x !== nothing,new_children)
+        end
+        ast_replace_children(node,new_children...)
+    end
+    rewrite(ast),nreduced
+end
+
+# The expression with the symbols that are keys of `values` replaced by their values.
+function ast_substitute_symbols(ast,values::AbstractDict)
+    ast isa Symbol && return get(values,ast,ast)
+    ast isa Expr || return ast
+    ast.head === :quote && return ast
+    Expr(ast.head,map(x -> ast_substitute_symbols(x,values),ast.args)...)
+end
+
+# Definitions nested in an expression (blocks of TensorBindingsTerm and EntriesTerm)
+# lifted before it: returns a block of the definitions, in order (a definition before its
+# uses) and renamed tensor_factor_1, tensor_factor_2, ... (deterministic names), followed
+# by the expression without blocks; the expression itself if it has no blocks. The
+# definitions are pure and their names unique.
+function ast_lift_blocks(ast)
+    definitions = Any[]
+    names = Dict{Symbol,Symbol}()
+    function visit(node)
+        if node isa Symbol
+            return get(names,node,node)
+        end
+        node isa Expr || return node
+        node.head === :quote && return node
+        if node.head === :block
+            statements = filter(x -> !(x isa LineNumberNode),node.args)
+            for statement in statements[1:end-1]
+                @assert ast_is_definition(statement)
+                lhs,rhs = statement.args
+                rhs = visit(rhs)
+                names[lhs] = Symbol("tensor_factor_",length(names)+1)
+                push!(definitions,Expr(:(=),names[lhs],rhs))
+            end
+            return visit(statements[end])
+        end
+        Expr(node.head,map(visit,node.args)...)
+    end
+    value = visit(ast)
+    isempty(definitions) ? value : Expr(:block,definitions...,value)
+end
 # End of AI-generated compiler passes.
