@@ -1985,7 +1985,11 @@ end
 function ast_constant_folding(ast)
     # TODO: add rule: a[?] += 0 => remove stmt 
     lhs_constants = Dict()
-    single_arg_functions = Set(map(ast_leaf, [+, :+, -, :-, LinearAlgebra.tr, :(LinearAlgebra.tr), sum, :sum, ])) # is there an abstract level to represent these leaf nodes? 
+    # Unary functions that map zero to zero: f(zero(p)) folds to zero(f(p)), which keeps the
+    # type of f's result (e.g. real of a complex zero is a real zero). real, imag, conj and
+    # float wrap whole integrands, e.g. real(c * (∇v ⋅ ∇u)) with a complex coefficient.
+    single_arg_functions = Set(map(ast_leaf, [+, :+, -, :-, LinearAlgebra.tr, :(LinearAlgebra.tr), sum, :sum,
+        real, :real, imag, :imag, conj, :conj, float, :float])) # is there an abstract level to represent these leaf nodes?
     multiple_arg_functions_any = Set(map(ast_leaf, [*, :*, :⋅, :dot, ⋅, ]))
     zero_calls = Set(map(ast_leaf, [zero, :zero]))
 
@@ -3162,7 +3166,8 @@ end
 #   diagonal component blocks of a vector Laplacian) are merged into the first of them,
 #   which is then contributed in place of each. Equal value symbols mean equal values
 #   because the optimized body defines each symbol once and shares common subexpressions
-#   (ast_optimize). Only blocks allocated once and contributed without a view are merged.
+#   (ast_optimize). Only blocks allocated once, with the same element type and dimensions,
+#   cleared with the same values and contributed without a view are merged.
 # Blocks with any other use stay unchanged. Returns the new AST and the number of blocks
 # dropped or merged.
 function ast_reduce_element_blocks(ast)
@@ -3199,6 +3204,8 @@ function ast_reduce_element_blocks(ast)
     direct = Set() # contributed without a view
     increments = Dict() # block => [(enclosing loops, indices, value)]
     nallocations = Dict()
+    allocations = Dict() # block => (element type, dimensions...)
+    fills = Dict() # block => [values]
     viewed, other = Set(), Set()
     loop_path = Any[]
     function scan(node)
@@ -3212,6 +3219,9 @@ function ast_reduce_element_blocks(ast)
             lhs,rhs = ast_lhs(node),ast_rhs(node)
             if lhs in allocated && ast_is_alloc(rhs)
                 nallocations[lhs] = get(nallocations,lhs,0) + 1
+                # alloc_zeros(name, T, dims...) or zeros(T, dims...): the buffer name differs per block.
+                args = ast_children(rhs)
+                allocations[lhs] = args[(ast_leaf_value(args[1]) === :alloc_zeros ? 3 : 2):end]
             elseif haskey(views,lhs) && is_call_to(rhs,(view_callee,))
                 push!(viewed,views[lhs]) # uses of the view count for its block
             else
@@ -3224,6 +3234,7 @@ function ast_reduce_element_blocks(ast)
             children[3] in allocated && push!(direct,block)
             foreach(scan,children[[1;2;4:end]])
         elseif is_fill(node)
+            push!(get!(() -> Any[],fills,block_of(children[2])),children[3])
             scan(children[3])
         elseif is_increment(node)
             array,indices... = ast_children(ast_lhs(node))
@@ -3246,7 +3257,7 @@ function ast_reduce_element_blocks(ast)
         mergeable = block in direct && !(block in viewed) && !(block in other) &&
             get(nallocations,block,0) == 1 && haskey(increments,block)
         mergeable || continue
-        signature = increments[block]
+        signature = (allocations[block],get(fills,block,()),increments[block])
         if haskey(representative,signature)
             replacement[block] = representative[signature]
         else
@@ -3308,7 +3319,9 @@ function ast_lift_blocks(ast)
                 @assert ast_is_definition(statement)
                 lhs,rhs = statement.args
                 rhs = visit(rhs)
-                names[lhs] = Symbol("tensor_factor_",length(names)+1)
+                # Numbered by definition, not by distinct name: a name bound twice would
+                # otherwise give the next definition the same number.
+                names[lhs] = Symbol("tensor_factor_",length(definitions)+1)
                 push!(definitions,Expr(:(=),names[lhs],rhs))
             end
             return visit(statements[end])

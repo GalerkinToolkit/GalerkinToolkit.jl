@@ -55,6 +55,7 @@ end
 
 # Component block of a tensor-valued field (see GT.contribute_element_block! with strides):
 # entry (row, col) of vals goes to packed entry base + row*row_stride + col*col_stride.
+# A valid component-block base: no base == -1 check (disabled pairs are dropped at code generation).
 @inline function cuda_contribute_element_block_atomic!(malloc,vals,face,base,
         shape::Val{S},strides::Val{R},::Type{I}) where {S,R,I}
     alloc = GT.element_csc_matrix_storage(malloc.allocation)

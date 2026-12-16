@@ -1435,7 +1435,10 @@ component_block_layout(base,nrows,ci,cj,nci,ncj) = (base + (ci-1) + (cj-1)*nrows
 Prepared contribution of a component block (see the eleven-argument
 `contribute_element!`): `values[i,j]` goes to the packed entry
 `base + 1 + (i-1)*row_stride + (j-1)*col_stride`. `nrows` and `ncols` are
-the block dimensions.
+the block dimensions. `base` is the base of the component block (see
+`component_block_layout`) and must be valid: unlike the six-argument method, there
+is no `base == -1` check, since the base of a disabled field pair does not determine
+the bases of its component blocks. Callers skip disabled pairs.
 """
 @inline function contribute_element_block!(malloc::MatrixAllocation,vals,face::Integer,
         base::Integer,nrows::Integer,ncols::Integer,row_stride::Integer,col_stride::Integer)
@@ -1534,6 +1537,7 @@ end
 
 @inline function contribute_element_block_atomic!(malloc::MatrixAllocation,vals,face::Integer,
         base::Integer,nrows::Integer,ncols::Integer,row_stride::Integer,col_stride::Integer)
+    # A valid component-block base, as for contribute_element_block! with strides.
     alloc = element_csc_matrix_storage(malloc.allocation)
     cache = element_csc_single_domain_cache(alloc)
     contribute_element_csc_strided_block_atomic!(alloc.nzval,cache.positions,vals,face,Int(base),

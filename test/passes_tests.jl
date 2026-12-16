@@ -374,6 +374,57 @@ end
     @test fold(:(zero(a) / 2)) == :(zero(a / 2))
     @test fold(:(zero(a)[2])) == :(zero(a[2]))
     @test fold(:(x / zero(a))) == :(x / zero(a))
+    # Unary functions that map zero to zero keep the type of their result.
+    @test fold(:(real(c * zero(a)))) == :(zero(real(c * a)))
+    @test fold(:(imag(zero(a)))) == :(zero(imag(a)))
+    @test fold(:(conj(zero(a)))) == :(zero(conj(a)))
+    @test fold(:(float(zero(a)))) == :(zero(float(a)))
+    @test fold(:(real(a))) == :(real(a))
+end
+
+@testset "Lifted definitions" begin
+    # A name bound twice (bindings of one expansion used twice) gets a new number per
+    # definition, so that the next definition does not reuse it.
+    ex = Base.remove_linenums!(:(begin
+        t = f(x)
+        t = f(x)
+        s = g(x)
+        t + s
+    end))
+    lifted = GT.ast_lift_blocks(ex)
+    @test lifted == Base.remove_linenums!(:(begin
+        tensor_factor_1 = f(x)
+        tensor_factor_2 = f(x)
+        tensor_factor_3 = g(x)
+        tensor_factor_2 + tensor_factor_3
+    end))
+end
+
+@testset "Element blocks merge only with equal allocations" begin
+    # The same increments in blocks of different dimensions or element types: only the
+    # blocks allocated alike are merged.
+    ast = Base.remove_linenums!(quote
+        b1 = alloc_zeros(s1,Float64,2,2)
+        b2 = alloc_zeros(s2,Float64,3,3)
+        b3 = alloc_zeros(s3,Float64,2,2)
+        b4 = alloc_zeros(s4,ComplexF64,2,2)
+        for e in 1:n
+            fill!(b1,0.0); fill!(b2,0.0); fill!(b3,0.0); fill!(b4,0.0)
+            b1[1,1] += v; b2[1,1] += v; b3[1,1] += v; b4[1,1] += v
+            GT.contribute_element!(alloc,b1,1,1,e)
+            GT.contribute_element!(alloc,b2,1,2,e)
+            GT.contribute_element!(alloc,b3,2,1,e)
+            GT.contribute_element!(alloc,b4,2,2,e)
+        end
+    end)
+    reduced,n = GT.ast_reduce_element_blocks(ast)
+    @test n == 1
+    contributed = Symbol[]
+    collect_blocks(node) = node isa Expr && (node.head === :call &&
+        node.args[1] == :(GT.contribute_element!) ? push!(contributed,node.args[3]) :
+        foreach(collect_blocks,node.args))
+    collect_blocks(reduced)
+    @test contributed == [:b1,:b2,:b1,:b4]
 end
 
 end # module

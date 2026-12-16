@@ -305,6 +305,28 @@ end
     @test GT.assemble_vector(v -> GT.∫(x -> (c*v(x))⋅w(x),dΩ),ComplexF64,V) ≈ conj(c)*b0
 end
 
+@testset "Branches on symbolic entries" begin
+    # Comparisons of symbolic entries depend on run-time values: they throw (instead of
+    # Base's false), and an expanded call that branches on them stays a dense call.
+    e = GT.symbolic_value(GT.leaf_term(:s;prototype=1.0))
+    for f in (iszero,isone,isnan,isfinite,x -> x == x,x -> isequal(x,x),x -> x == 0)
+        @test_throws GT.SymbolicBranchError f(e)
+    end
+    @test iszero(zero(e)) # no groups: zero for all loop indices
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,2)
+    V = GT.lagrange_space(Ω,1;tensor_size=Val((2,)))
+    J = ForwardDiff.jacobian
+    # J[1,1] is zero for the DOFs of the second component and nonzero at the integration
+    # points for those of the first (Q1), i.e. f(J) = J + P1*J.
+    f(M) = iszero(M[1,1]) ? M : 2*M
+    P1 = GT.uniform_quantity(SMatrix{2,2}(1.0,0.0,0.0,0.0))
+    A = GT.assemble_matrix((u,v) -> GT.∫(x -> GT.call(f,J(u,x))⋅J(v,x),dΩ),Float64,V,V)
+    expected = GT.assemble_matrix((u,v) -> GT.∫(x -> (J(u,x)+P1*J(u,x))⋅J(v,x),dΩ),Float64,V,V)
+    @test A ≈ expected
+end
+
 @testset "User matrix assembly and shared integration data" begin
     mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
     omega = GT.interior(mesh)

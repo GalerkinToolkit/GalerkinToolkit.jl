@@ -918,6 +918,12 @@ end
     @test element_scatters(weighted,vector_space(3)) == 2
     W = vector_space(3)
     @test GT.assemble_matrix(weighted,Float64,W,W) ≈ GT.assemble_matrix(weighted,Float64,W,W;assembly_method=csc)
+    # The same with a complex coefficient and real(...) around the integrand (constant
+    # folding of real applied to a zero).
+    complex_coefficient = GT.analytical_field(x->(1+x[1])*(1+2im),omega)
+    real_weighted = (u,v) -> GT.∫(x->real(complex_coefficient(x)*(jac(v,x)⋅jac(u,x))),dx)
+    @test element_scatters(real_weighted,W) == 2
+    @test GT.assemble_matrix(real_weighted,Float64,W,W) ≈ GT.assemble_matrix(weighted,Float64,W,W)
     # Elasticity couples all components: one element matrix for Q3 (16 nodes), four
     # component blocks for Q1 (4 nodes, unrolled node loops).
     @test element_scatters(elasticity,vector_space(3)) == 1

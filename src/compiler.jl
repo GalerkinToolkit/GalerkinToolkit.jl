@@ -406,6 +406,14 @@ has_tensor_dofs(layouts) = any(layout -> first(layout) != 1,layouts)
 # for two of them. A field pair whose component pairs are all zero (e.g. a
 # pressure-pressure pair) does not count. Lifted definitions (ast_lift_blocks) that
 # depend on these indices are substituted first; the others are equal for all pairs.
+# TODO: Decide the layout per field pair instead of for the whole form. E.g. in the Stokes
+# form jac(v)⋅jac(u) - tr(jac(v))*p + q*tr(jac(u)) the velocity pair drops 6 of its 9
+# component blocks, so the velocity-pressure pairs get 3 component blocks each although they
+# save none. Whether this costs time needs a measurement (A100) first; the templates would
+# need one layout per field pair.
+# TODO: Code generation of the 3D vector-valued DG Q1 skeleton integrand is slow (node,
+# component and side loops all unrolled). Measure it; the unrolling itself is to be decided
+# by the cost model of the threads-per-element work, not capped here.
 function integrand_component_savings(integrand,symbols,layouts_test,layouts_trial,
         n_faces_around_test,n_faces_around_trial)
     face_around_test,face_around_trial,field_test,field_trial,component_test,component_trial = symbols
@@ -1181,6 +1189,21 @@ Base.convert(::Type{SymbolicEntry{T}},x::Number) where T = symbolic_constant(con
 Base.promote_rule(::Type{SymbolicEntry{T}},::Type{S}) where {T,S<:Number} = SymbolicEntry{promote_type(T,S)}
 Base.promote_rule(::Type{SymbolicEntry{T}},::Type{SymbolicEntry{S}}) where {T,S} = SymbolicEntry{promote_type(T,S)}
 
+# Comparisons and predicates of a SymbolicEntry depend on run-time values, except that an
+# entry without groups is zero. Base's fallbacks would answer false (== is === on the
+# struct, isfinite(x) = iszero(x - x), isnan(::Number) = false) and bake one branch of
+# the traced function into the expansion. They throw instead, so that expand_tensor_call
+# keeps the call on the dense arrays (evaluated at run time). isequal and isone go through ==.
+struct SymbolicBranchError <: Exception
+    f::Symbol
+end
+Base.showerror(io::IO,e::SymbolicBranchError) =
+    print(io,"SymbolicBranchError: $(e.f) of a SymbolicEntry depends on run-time values")
+Base.:(==)(::SymbolicEntry,::SymbolicEntry) = throw(SymbolicBranchError(:(==)))
+Base.iszero(a::SymbolicEntry) = isempty(a.groups) || throw(SymbolicBranchError(:iszero))
+Base.isnan(::SymbolicEntry) = throw(SymbolicBranchError(:isnan))
+Base.isfinite(::SymbolicEntry) = throw(SymbolicBranchError(:isfinite))
+
 # The entries of a TensorLagrangeTerm as SymbolicEntry with the shape of the value or
 # Jacobian: the value entry c is s and the Jacobian entries (c,j) are g[j], masked by the
 # form argument's field and face-around mask and component == c. With a vector of
@@ -1252,6 +1275,10 @@ dependencies(term::EntriesTerm) = term.dependencies
 entry_terms(term::EntriesTerm) = term.dependencies[1:length(term.entries)]
 binding_pairs(term::EntriesTerm) = map(Pair,term.names,term.dependencies[length(term.entries)+1:end])
 
+# The new entries are the new entry terms as single unmasked groups: the old groups would
+# refer to the old dependencies (capture! and parametrize! rename leaves here). The masks
+# stay inside the entry terms (ifelse), so an expansion of the result is correct, but
+# without the group structure (no merged masks or dropped component pairs).
 function replace_dependencies(term::EntriesTerm,dependencies)
     n = length(term.entries)
     entries = map((e,t) -> symbolic_value(t,e.prototype),Tuple(term.entries),Tuple(dependencies[1:n]))
@@ -1278,6 +1305,10 @@ function symbolic_argument(term,bindings)
         return term.entries
     end
     p = prototype(term)
+    # TODO: Support UniformScaling (e.g. I in σ(u) = 2ε(u) + λ*tr(ε(u))*I or 2ν*ε(u) - p*I)
+    # so these forms expand symbolically instead of falling back to dense SMatrix (the sum
+    # stays a call, and the outer product sees σ(u) as an unmasked array). one(ε(u)) in
+    # place of I already expands.
     (p isa Number || p isa StaticArray) || return nothing
     # Bound to a name, as the scalar factors, unless a leaf.
     if !(term isa LeafTerm)
