@@ -77,7 +77,8 @@ in CUDA constant memory. Preparing the arrays and tabulating basis functions sti
 happens on the CPU. The tests read all prepared buffers in parallel GPU kernels
 and check reordered domain-to-cell/node/DOF addressing for scalar CG spaces of
 orders 1–3 in dimensions 1–3. Generated matrix assembly covers single- and
-multi-field forms on volume, boundary and skeleton domains; vector assembly
+multi-field forms on volume, boundary and skeleton domains, including fields on the
+boundary faces only (Lagrange multipliers, inactive on the volume); vector assembly
 remains separate work. One thread assembles one element and keeps its element
 matrices in thread-local memory, which the driver reserves for every resident
 thread. Large element blocks therefore do not launch: Stokes Q2–Q1 on hexahedra

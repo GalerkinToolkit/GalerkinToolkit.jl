@@ -708,6 +708,7 @@ function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
         (space_term, domain_term, face_term, field_term) = map(leaf_term, (space, domain, face, field))
         to_leaf_term = x -> (x isa AbstractTerm) ? x : leaf_term(x)
         is_reference = is_reference_domain(space_domain)
+        check_field_integration_domain(space_domain,domain,the_field)
 
         if D == d
             # the_face_around_term = leaf_term(nothing, is_compile_constant=true)
@@ -735,6 +736,20 @@ function form_argument_quantity(space::AbstractSpace,arg,the_field=1)
             SkeletonTerm(FormArgumentTerm(dependencies, D, is_reference, :skeleton), n_faces_around,the_face_around)
         end
     end
+end
+
+# A field on lower-dimensional faces than the integration faces (e.g. a Lagrange
+# multiplier on the boundary, in a volume integral) is not defined there: assembly treats
+# it as inactive (max_num_faces_around), and an integrand that uses it is an error.
+# `the_field`: field number of a form argument, or nothing for a discrete field.
+function check_field_integration_domain(space_domain,integration_domain,the_field)
+    D = num_dims(space_domain)
+    d = num_dims(integration_domain)
+    if D < d
+        what = the_field === nothing ? "A discrete field" : "Field $the_field of a form argument"
+        throw(ArgumentError("$what is defined on $D-dimensional faces and cannot be used in an integral over $d-dimensional faces (e.g. a Lagrange multiplier on the boundary in a volume integral)"))
+    end
+    nothing
 end
 
 # Dependencies: (f,space,domain,face,the_field,field,the_face_around,face_around,node,component).
@@ -829,6 +844,7 @@ function term(uh::DiscreteField,opts)
     index = GT.index(opts)
     face = domain_face_index(index)
     f = value
+    check_field_integration_domain(space_domain,domain,nothing)
     if D == d
         face_around = nothing
         dependencies = map(leaf_term,(f,uh,domain,face,face_around))

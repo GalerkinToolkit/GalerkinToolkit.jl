@@ -304,4 +304,40 @@ end
     @test occursin("thread-local memory",error.msg) && occursin("CPUThreadedExecution",error.msg)
 end
 
+# Dirichlet conditions by a Lagrange multiplier on the boundary (test/multiplier_tests.jl):
+# the multiplier field lives on the boundary faces, is inactive in the volume and skeleton
+# kernels and couples to the traces of V in the boundary kernel.
+@testset "Generated CUDA boundary multiplier assembly" begin
+    ∇ = ForwardDiff.gradient
+    mean(f,u,x) = 0.5*(f(u[1],x)+f(u[2],x))
+    jump(u,n,x) = u[2](x)*n[2](x) + u[1](x)*n[1](x)
+    for (method,k,qdegree,qcontinuous) in ((:dg,1,0,false),(:dg,2,1,false),(:cg,2,2,true))
+        mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+        D = GT.num_dims(mesh)
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        dΩ,dΓ = GT.measure(Ω,2k),GT.measure(Γ,2k)
+        X = GT.lagrange_space(Ω,k;continuous=Val(method === :cg)) ×
+            GT.lagrange_space(Γ,qdegree;continuous=Val(qcontinuous))
+        a_ΩΓ = ((u,p),(v,q)) -> GT.∫(x->∇(v,x)⋅∇(u,x),dΩ) + GT.∫(x->v(x)*p(x)+q(x)*u(x),dΓ)
+        a = if method === :dg
+            GT.group_interior_faces!(mesh;group_name="__INTERIOR_FACES__")
+            Λ = GT.skeleton(mesh;group_names=["__INTERIOR_FACES__"])
+            dΛ,n_Λ,h_Λ = GT.measure(Λ,2k),GT.unit_normal(mesh,D-1),GT.face_diameter_field(Λ)
+            γ = 4.0*k*(k+1)
+            ((u,p),(v,q)) -> a_ΩΓ((u,p),(v,q)) +
+                GT.∫(x->(γ/h_Λ(x))*jump(v,n_Λ,x)⋅jump(u,n_Λ,x)-jump(v,n_Λ,x)⋅mean(∇,u,x)-mean(∇,v,x)⋅jump(u,n_Λ,x),dΛ)
+        else
+            a_ΩΓ
+        end
+        expected = GT.assemble_matrix(a,Float64,X,X)
+        A,cache = GT.assemble_matrix(a,Float64,X,X;execution=GT.CUDAExecution(),reuse=Val(true))
+        host = SparseMatrixCSC(A)
+        @test host.colptr == expected.colptr && host.rowval == expected.rowval
+        @test host ≈ expected rtol=1e-11 atol=1e-12
+        fill!(nonzeros(A),NaN)
+        @test GT.update_matrix!(A,cache;parameters=()) === A
+        @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-12
+    end
+end
+
 end # module

@@ -302,19 +302,32 @@ function tabulate_shape_functions(f, reffe, points)
 end
 
 
-# DOFData preserves the global DOFs per face, assuming uniform DOF counts.
+# DOFData preserves the global DOFs per face, as a table with one column per face.
 # TODO: review dofs_expr for boundary and skeleton. Now the global dof accessing for interior is clear.
 struct DOFData{A}
     face_dofs::A # CPU: Matrix{Ti}, with integer DOF IDs Ti and one contiguous column per cell.
                  # [local_dof,mesh_cell] -> global DOF ID within this field's space.
-                 # Positive IDs index free DOFs; negative IDs encode Dirichlet DOFs.
-                 # Shares the space's packed face_dofs.data buffer without copying DOF IDs.
+                 # Positive IDs index free DOFs; negative IDs encode Dirichlet DOFs; 0 pads
+                 # the columns of faces with fewer DOFs (spaces on a subset of the faces).
+                 # With uniform counts, shares the space's packed face_dofs.data buffer
+                 # without copying DOF IDs.
 end
 
 function DOFData(space::AbstractSpace)
     dofs = face_dofs(space)
-    ndofs = isempty(dofs) ? 0 : length(first(dofs))
-    DOFData(reshape(dofs.data,ndofs,length(dofs)))
+    nfaces = length(dofs)
+    ptrs = dofs.ptrs
+    ndofs = nfaces == 0 ? 0 : maximum(face->Int(ptrs[face+1]-ptrs[face]),1:nfaces)
+    # Every face has the maximum count: share the packed buffer without copying.
+    length(dofs.data) == ndofs*nfaces && return DOFData(reshape(dofs.data,ndofs,nfaces))
+    # Spaces on a subset of their mesh faces (e.g. a Lagrange multiplier on the boundary
+    # faces) have empty DOF lists on the other faces: pad with DOF 0 (skip_dof skips it).
+    padded = zeros(eltype(dofs.data),ndofs,nfaces)
+    for face in 1:nfaces
+        dofs_face = dofs[face]
+        padded[1:length(dofs_face),face] = dofs_face
+    end
+    DOFData(padded)
 end
 face_dofs(data::DOFData) = data.face_dofs
 
@@ -342,6 +355,9 @@ function dofs_expr(space, integration_domain, space_expr, mesh_expr, face_expr, 
         face_expr
     elseif d+1 == D
         :(face_side_cells($(face_side_data_expr(mesh_expr, d)))[$face_around_expr, $face_expr])
+    elseif D < d
+        # Inactive field (no sides, see max_num_faces_around): never evaluated.
+        return :nothing
     else
         throw(ArgumentError("DOFs of $D-cells on $d-faces are only supported for d == D or d+1 == D"))
     end

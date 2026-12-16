@@ -2600,7 +2600,11 @@ function num_faces_around_accesor(domain_space,domain)
     d = num_dims(domain)
     D = num_dims(domain_space)
     faces_around = GT.faces_around(domain)
-    if d == D
+    if D < d
+        # Inactive field, as in max_num_faces_around. The cached CSC replays positions in
+        # counting order, so the counter and the assembly kernels must agree.
+        accessor((face,face_around=nothing)->0,1)
+    elseif d == D
         num_faces_around_accesor_interior(domain_space,space)
     elseif d+1==D && faces_around !== nothing
         num_faces_around_accesor_interior(domain_space,space)

@@ -284,13 +284,13 @@ end
 function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
     # Single- and multi-field spaces: the kernel loops over field pairs like the CPU one.
-    # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces.
-    D = GT.num_dims(GT.domain(trial_space))
-    GT.num_dims(GT.domain(test_space)) == D ||
-        throw(ArgumentError("CUDA matrix generation requires trial and test spaces of one dimension"))
+    # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
+    # per field, since fields may live on different domains: a field on lower-dimensional
+    # faces than the integration faces (e.g. a boundary multiplier) is inactive there.
+    field_dims = map(space->GT.num_dims(GT.domain(space)),(GT.fields(trial_space)...,GT.fields(test_space)...))
     for contribution in contributions
         d = GT.num_dims(GT.domain(contribution))
-        d == D || d+1 == D ||
+        all(D -> D < d || d == D || d+1 == D,field_dims) ||
             throw(ArgumentError("CUDA matrix generation supports volume, boundary and skeleton integrals"))
     end
     terms = map(contributions,prototypes) do contribution,prototype

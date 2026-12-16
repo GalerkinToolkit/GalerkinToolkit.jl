@@ -23,11 +23,20 @@ function is_boundary(dom::AbstractDomain)
     faces_around(dom) !== nothing && (num_dims(dom) + 1) == num_dims(mesh(dom))
 end
 
+# Number of sides (cells around an integration face) of a field interpolated on
+# `interpolation_domain`. A field on lower-dimensional faces than the integration faces
+# (e.g. a Lagrange multiplier on the boundary, in a volume integral) has no sides there:
+# it is inactive on the domain, has no DOFs and receives no contributions. Integrands may
+# not use it (form_argument_quantity). The DOF lookups (dofs_expr,
+# element_csc_dof_arrays) and the sparsity counter (num_faces_around_accesor) follow
+# the same rule.
 function max_num_faces_around(interpolation_domain::AbstractDomain,integration_domain::AbstractDomain)
     D = num_dims(interpolation_domain)
     d = num_dims(integration_domain)
     faces_around = GT.faces_around(integration_domain)
-    if d == D
+    if D < d
+        0
+    elseif d == D
         1
     elseif d+1==D && faces_around !== nothing
         1

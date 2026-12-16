@@ -143,8 +143,9 @@ function allocate_matrix_barrier_impl!(counter,nfaces,fields_i,fields_j,field_fa
     counter
 end
 
+# DOF 0 pads the DOF tables of spaces on a subset of their mesh faces (DOFData).
 function skip_dof(i,free_or_dirichlet)
-    (i>0 && free_or_dirichlet == DIRICHLET) || (i<0 && free_or_dirichlet == FREE)
+    iszero(i) || (i>0 && free_or_dirichlet == DIRICHLET) || (i<0 && free_or_dirichlet == FREE)
 end
 
 struct MatrixAllocation{A,B,C} <: AbstractType
@@ -1008,14 +1009,17 @@ end
 function element_csc_dof_arrays(space,domain)
     dofs = face_dofs(space)
     d,D = num_dims(domain),num_dims(space)
-    incidence = d == D ? nothing : face_incidence(topology(mesh(space)),d,D)
+    # A field on lower-dimensional faces is inactive on this domain (max_num_faces_around).
+    active = D >= d
+    incidence = d >= D ? nothing : face_incidence(topology(mesh(space)),d,D)
     selected_sides = d+1 == D ? faces_around(domain) : nothing
-    (;dofs=dofs.data,dof_ptrs=dofs.ptrs,domain_faces=faces(domain),selected_sides,
+    (;active,dofs=dofs.data,dof_ptrs=dofs.ptrs,domain_faces=faces(domain),selected_sides,
         cells=incidence === nothing ? nothing : incidence.data,
         cell_ptrs=incidence === nothing ? nothing : incidence.ptrs)
 end
 
 function element_csc_num_sides(data,face)
+    data.active || return 0
     (data.cell_ptrs === nothing || data.selected_sides !== nothing) && return 1
     mesh_face = data.domain_faces[face]
     Int(data.cell_ptrs[mesh_face+1]-data.cell_ptrs[mesh_face])
@@ -1204,6 +1208,8 @@ function prepare_element_csc_domain_blocks!(malloc,cache,space_i,space_j,domain,
         nsi = max_num_faces_around(GT.domain(spaces_i[field_i]),domain)
         nsj = max_num_faces_around(GT.domain(spaces_j[field_j]),domain)
         shape = (nr,nc,nsi,nsj)
+        # A pair with an inactive field has no entries: leave it disabled.
+        (nsi == 0 || nsj == 0) && continue
         for d in 1:4
             cache.block_sizes[d,field_i,field_j] = shape[d]
         end
