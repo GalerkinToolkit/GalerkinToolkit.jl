@@ -850,8 +850,10 @@ function term(uh::DiscreteField,opts)
         dependencies = map(leaf_term,(f,uh,domain,face,face_around))
         DiscreteFieldTerm(dependencies)
     elseif D==d+1 && faces_around !== nothing
+        # Boundary integral of a cell field: evaluate it on the cell around each face, as
+        # form_argument_quantity does (faces_around(domain)[face]).
         dependencies = map(leaf_term,(f,uh,domain,face,))
-        the_face_around_term = face_around_term(index,d,D)
+        the_face_around_term = RefTerm(leaf_term(faces_around),leaf_term(face))
         DiscreteFieldTerm((dependencies...,the_face_around_term))
     else
         face_around = :the_face_around

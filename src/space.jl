@@ -2654,7 +2654,7 @@ end
 # Should the CartesianProductSpace really have a different behavior?
 Base.iterate(m::DiscreteField{A,<:CartesianProductSpace} where A) = iterate(fields(m))
 Base.iterate(m::DiscreteField{A,<:CartesianProductSpace} where A,state) = iterate(fields(m),state)
-Base.getindex(m::DiscreteField{A,<:CartesianProductSpace} where A,field::Integer) = field(m,field)
+Base.getindex(m::DiscreteField{A,<:CartesianProductSpace} where A,i::Integer) = field(m,i)
 Base.length(m::DiscreteField{A,<:CartesianProductSpace} where A) = num_fields(m)
 
 function discrete_field_quantity(a::CartesianProductSpace,free_vals,diri_vals)

@@ -1364,20 +1364,26 @@ end
 # (Val(false)) or atomic (Val(true)) additions. A whole block of a field pair has strides
 # (1, rows of the packed block); a component block of a tensor-valued field has larger
 # strides (see the eleven-argument contribute_element!). Generated callers supply valid
-# one-based values and a precomputed layout. Zero values (e.g. the structural zeros between
-# the components of tensor-valued fields, field_dof_layouts) are skipped.
+# one-based values and a precomputed layout. Atomic additions skip zero values (e.g. the
+# structural zeros between the components of tensor-valued fields, field_dof_layouts):
+# a skipped atomic saves more than the test costs. Plain additions add every value: adding
+# a zero costs less than the test, whose branch is unpredictable when local matrices hold
+# many zeros (DG face blocks), up to 3 % of serial Poisson CG/DG re-assembly.
 @inline function element_csc_scatter!(nzval,positions,vals,face,base,strides,atomic::Val)
     position_base = element_csc_position_base(positions,face,base)
     row_stride,col_stride = strides
     @inbounds for j in axes(vals,2), i in axes(vals,1)
         p = element_csc_position(positions,position_base+1+(i-1)*row_stride+(j-1)*col_stride,face)
         v = vals[i,j]
-        if p != 0 && !iszero(v)
+        if p != 0 && !element_csc_skip_value(v,atomic)
             element_csc_add!(nzval,p,v,atomic)
         end
     end
     nothing
 end
+
+@inline element_csc_skip_value(v,::Val{false}) = false
+@inline element_csc_skip_value(v,::Val{true}) = iszero(v)
 
 # Inherit the caller's @inbounds (Atomix checks bounds unless it is inbounds).
 Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{false}) = (nzval[p] += v; nothing)

@@ -69,5 +69,29 @@ display(x)
 x = GT.dirichlet_values(v1xv2)
 display(x)
 
+@testset "Discrete fields: boundary integrals and indexing of product fields" begin
+    # A cell field on a boundary integral (value and normal derivative), CG and DG, and
+    # xh[i] on a product-space field (it used to call the integer argument).
+    ∇ = ForwardDiff.gradient
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,3))
+    Ω = GT.interior(mesh)
+    Γ = GT.boundary(mesh)
+    n = GT.unit_normal(mesh,1)
+    for k in (1,2), continuous in (true,false)
+        dΩ = GT.measure(Ω,2k)
+        dΓ = GT.measure(Γ,2k)
+        V = GT.lagrange_space(Ω,k;continuous=Val(continuous))
+        uh = GT.interpolate(GT.analytical_field(x->x[1]+2x[2],Ω),V)
+        @test sum(∫(x->uh(x),dΓ)) ≈ 6
+        @test sum(∫(x->(n(x)⋅∇(uh,x))^2,dΓ)) ≈ 10
+        Q = GT.lagrange_space(Γ,1)
+        xh = GT.solution_field(V × Q,vcat(GT.free_values(uh),fill(2.0,length(GT.free_dofs(Q)))))
+        u1,u2 = xh
+        @test GT.free_values(xh[1]) == GT.free_values(u1)
+        @test GT.free_values(xh[2]) == GT.free_values(u2)
+        @test sum(∫(x->xh[1](x),dΩ)) ≈ 1.5
+        @test sum(∫(x->xh[2](x),dΓ)) ≈ 8
+    end
+end
 
 end # module
