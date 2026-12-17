@@ -1383,12 +1383,11 @@ end
 end
 
 @inline element_csc_skip_value(v,::Val{false}) = false
-@inline element_csc_skip_value(v,::Val{true}) = iszero(v)
+@inline element_csc_skip_value(v,::Val{true}) = skip_atomic_add(v)
 
-# Inherit the caller's @inbounds (Atomix checks bounds unless it is inbounds).
+# Inherit the caller's @inbounds (atomic_add! checks bounds unless it is inbounds).
 Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{false}) = (nzval[p] += v; nothing)
-Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{true}) =
-    (Atomix.@atomic :monotonic nzval[p] += v; nothing)
+Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{true}) = atomic_add!(nzval,p,v)
 
 @inline contribute_element_csc_block!(nzval,positions,vals,face,base,shape) =
     element_csc_scatter!(nzval,positions,vals,face,base,(1,shape[1]),Val(false))
@@ -1647,7 +1646,7 @@ function contribute_atomic!(alloc::MonolithicAssemblyAllocation,v,i,field_i)
 end
 
 function contribute_atomic!(alloc::DirectVectorAllocation,v,i,field_i)
-    @inbounds Atomix.@atomic :monotonic alloc.vector[i] += v
+    @inbounds atomic_add!(alloc.vector,i,v)
     nothing
 end
 

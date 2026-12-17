@@ -53,7 +53,10 @@ allocation and its workspace factory are unchanged.
 See `execution_tests.jl` for generated Poisson and mass-matrix checks. The suite
 covers CG orders 1–3 on tensor-product and simplex meshes, overlapping domains,
 parameter updates, and output reuse. The rectangular variable-coefficient case
-uses an independent quadrature reference.
+uses an independent quadrature reference. Complex matrices (`ComplexF32`, `ComplexF64`)
+and matrix derivatives with `ForwardDiff.Dual` parameters are checked against CPU
+assembly. `atomic_tests.jl` checks `GT.atomic_add!` in kernels for each strategy
+(native, fieldwise, compare-and-swap, user styles) and the generated instructions.
 
 Prepared mesh, space, domain, and DOF data can also be transferred directly:
 

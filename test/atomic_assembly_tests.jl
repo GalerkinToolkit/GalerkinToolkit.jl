@@ -1,6 +1,9 @@
 module AtomicAssemblyTests
 
 using Test
+using LinearAlgebra
+using StaticArrays
+import ForwardDiff
 import GalerkinToolkit as GT
 
 function matrix_argument(nzval,positions,shapes,offsets=zeros(eltype(positions),1,1))
@@ -16,15 +19,18 @@ function no_warm_allocations(f::F) where F
     (@allocated(f()),@allocations(f())) == (0,0)
 end
 
+# Values 1:6, with imaginary parts 7:12 for complex types.
+test_values(::Type{T},n) where T = T <: Complex ? T.(complex.(1:n,n+1:2n)) : T.(1:n)
+
 @testset "Atomic element CSC contributions" begin
-    for T in (Float32,Float64),Ti in (Int32,Int64)
+    for T in (Float32,Float64,ComplexF32,ComplexF64),Ti in (Int32,Int64)
         positions = reshape(Ti.(1:90),30,3)
         positions[5,2] = 0
         nzval = zeros(T,90)
         argument = matrix_argument(nzval,positions,reshape(Ti[4,5,1,1],4,1,1))
-        values = reshape(T.(1:6),2,3)
+        values = reshape(test_values(T,6),2,3)
         expected = zeros(T,90)
-        expected[[34,38,39,42,43]] = T[1,3,4,5,6]
+        expected[[34,38,39,42,43]] = values[[1,3,4,5,6]]
         @test GT.contribute_element_block_atomic!(argument,values,2,3,4,5) === nothing
         @test nzval == expected
         @test GT.contribute_element_block_atomic!(argument,values,2,-1,4,5) === nothing
@@ -71,7 +77,7 @@ end
         nzval = zeros(T,13)
         atomic = matrix_argument(nzval,positions,shapes)
         sequential = matrix_argument(zeros(T,13),positions,shapes)
-        values = ones(T,2,3)
+        values = reshape(test_values(T,6),2,3)
         for face in reverse(axes(positions,2))
             GT.contribute_element!(sequential,values,1,1,face)
             @test GT.contribute_element_atomic!(atomic,values,1,1,face) === nothing
@@ -92,8 +98,8 @@ end
             GT.contribute_element_block_atomic!(selected,values,1,0,2,3)
         end
         expected = zeros(T,13)
-        for p in positions[1:6,1]
-            p != 0 && (expected[p] += T(2))
+        for (p,v) in zip(positions[1:6,1],values)
+            p != 0 && (expected[p] += 2v)
         end
         @test nzval == expected
         @test parent_storage.nzval === atomic.allocation.nzval
@@ -158,16 +164,17 @@ end
 
 =#
 @testset "Concurrent atomic matrix updates" begin
-    for T in (Float32,Float64)
+    for T in (Float32,Float64,ComplexF32,ComplexF64)
         positions = repeat(reshape(Int32[1,2,0,3],4,1),1,4)
         nzval = zeros(T,3)
         argument = matrix_argument(nzval,positions,reshape(Int32[2,2,1,1],4,1,1))
-        values = ones(T,2,2)
+        unit = T <: Complex ? T(1+2im) : one(T)
+        values = fill(unit,2,2)
         repetitions = 1_000
         for _ in 1:3
             fill!(nzval,0)
             concurrent_matrix!(argument,values,repetitions)
-            @test nzval == fill(T(4repetitions*Threads.nthreads()),3)
+            @test nzval == fill(T(4repetitions*Threads.nthreads())*unit,3)
         end
         #= TODO: Re-enable concurrent vector assembly.
         storage = GT.DirectVectorAllocation(zeros(T,2))
@@ -180,6 +187,271 @@ end
         end
         =#
     end
+end
+
+# The added value is converted to the element type of the array (here a ComplexF64 and an
+# Int into ComplexF32 storage, and an Int into Float64 storage).
+@testset "Atomic adds convert the value" begin
+    a = zeros(ComplexF32,3)
+    GT.atomic_add!(a,2,1.5+2.5im)
+    GT.atomic_add!(a,2,1)
+    @test a == ComplexF32[0,2.5+2.5im,0]
+    b = zeros(Float64,2)
+    GT.atomic_add!(b,1,2)
+    @test b == [2.0,0.0]
+    @test_throws BoundsError GT.atomic_add!(a,4,1)
+    @test_throws BoundsError GT.atomic_add!(b,0,1)
+end
+
+function concurrent_direct_vector!(storage,value,repetitions)
+    @sync for _ in 1:Threads.nthreads()
+        Threads.@spawn begin
+            for _ in 1:repetitions,i in (1,2,1,2)
+                GT.contribute_atomic!(storage,value,i,1)
+            end
+        end
+    end
+end
+
+@testset "Concurrent atomic direct vector updates" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64)
+        storage = GT.DirectVectorAllocation(zeros(T,2))
+        value = T <: Complex ? T(1+2im) : one(T)
+        repetitions = 1_000
+        for _ in 1:3
+            GT.reset!(storage)
+            concurrent_direct_vector!(storage,value,repetitions)
+            @test storage.vector == fill(T(2repetitions*Threads.nthreads())*value,2)
+        end
+        call = let storage=storage,value=value
+            ()->GT.contribute_atomic!(storage,value,2,1)
+        end
+        @test no_warm_allocations(call)
+    end
+end
+
+# Types for the strategies of GT.atomic_add!. MaxPlus32 has a + that is not fieldwise:
+# without a declaration it gets the compare-and-swap loop.
+struct MaxPlus32
+    x::Float32
+    y::Float32
+end
+Base.:+(a::MaxPlus32,b::MaxPlus32) = MaxPlus32(max(a.x,b.x),a.y+b.y)
+Base.zero(::Type{MaxPlus32}) = MaxPlus32(-Inf32,0f0)
+Base.zero(::MaxPlus32) = zero(MaxPlus32)
+
+# A 4-byte primitive type with a saturating + (no padding, not native to Atomix).
+primitive type Saturating32 32 end
+Saturating32(x::Integer) = reinterpret(Saturating32,UInt32(x))
+Base.UInt32(x::Saturating32) = reinterpret(UInt32,x)
+Base.:+(a::Saturating32,b::Saturating32) = Saturating32(min(UInt64(UInt32(a))+UInt32(b),typemax(UInt32)))
+Base.zero(::Type{Saturating32}) = Saturating32(0)
+Base.zero(::Saturating32) = zero(Saturating32)
+Base.iszero(x::Saturating32) = iszero(UInt32(x))
+
+# A quaternion-like type, fieldwise by declaration (32 bytes: too large for CAS).
+struct Quaternion
+    a::Float64
+    b::Float64
+    c::Float64
+    d::Float64
+end
+Base.:+(p::Quaternion,q::Quaternion) = Quaternion(p.a+q.a,p.b+q.b,p.c+q.c,p.d+q.d)
+Base.:*(n::Integer,q::Quaternion) = Quaternion(n*q.a,n*q.b,n*q.c,n*q.d)
+Base.zero(::Type{Quaternion}) = Quaternion(0,0,0,0)
+Base.zero(::Quaternion) = zero(Quaternion)
+GT.atomic_add_style(::Type{Quaternion}) = GT.FieldwiseAtomicAdd()
+
+# Undeclared, 32 bytes: no atomic addition.
+struct Undeclared
+    a::NTuple{4,Float64}
+end
+Base.zero(::Type{Undeclared}) = Undeclared((0.0,0.0,0.0,0.0))
+
+# Padding (Int8 followed by Int32): CAS would compare padding bytes.
+struct Padded
+    a::Int8
+    b::Int32
+end
+
+# A field that is not a native Atomix type cannot be added fieldwise.
+struct BoolPair
+    a::Bool
+    b::Bool
+end
+GT.atomic_add_style(::Type{BoolPair}) = GT.FieldwiseAtomicAdd()
+
+# A user style for a type of its own: a lock per array, CPU only, for a type no hardware
+# atomic can add (BigFloat is not isbits).
+struct LockedBig
+    x::BigFloat
+end
+Base.:+(a::LockedBig,b::LockedBig) = LockedBig(a.x+b.x)
+Base.zero(::Type{LockedBig}) = LockedBig(big(0))
+Base.zero(::LockedBig) = zero(LockedBig)
+Base.iszero(a::LockedBig) = iszero(a.x)
+Base.:(==)(a::LockedBig,b::LockedBig) = a.x == b.x
+struct GlobalLockAdd <: GT.AtomicAddStyle end
+const BIG_LOCK = ReentrantLock()
+GT.atomic_add_style(::Type{LockedBig}) = GlobalLockAdd()
+function GT.atomic_add!(::GlobalLockAdd,a,i,v)
+    @lock BIG_LOCK a[i] += v
+    nothing
+end
+
+# A user style for an already supported type, as a user would write it: the real and
+# imaginary parts as two Atomix additions on the real view of the array.
+struct SplitComplexAdd <: GT.AtomicAddStyle end
+Base.@propagate_inbounds function GT.atomic_add!(::SplitComplexAdd,a,i,v)
+    parts = reinterpret(real(eltype(a)),a)
+    GT.Atomix.@atomic :monotonic parts[2i-1] += real(v)
+    GT.Atomix.@atomic :monotonic parts[2i] += imag(v)
+    nothing
+end
+
+function concurrent_adds!(a,v,repetitions)
+    @sync for _ in 1:Threads.nthreads()
+        Threads.@spawn for _ in 1:repetitions,i in eachindex(a)
+            @inbounds GT.atomic_add!(a,i,v)
+        end
+    end
+    a
+end
+
+# The expected sum of n additions of v to a zero entry.
+repeated_sum(v,n) = foldl((s,_)->s+v,1:n;init=zero(v))
+
+const Dual3 = ForwardDiff.Dual{Nothing,Float64,3}
+const dual3 = Dual3(1.0,ForwardDiff.Partials((2.0,-3.0,0.5)))
+const NestedDual = ForwardDiff.Dual{Nothing,Dual3,2}
+
+@testset "Atomic add styles" begin
+    styles = [
+        Float16=>GT.AtomixAtomicAdd,Float32=>GT.AtomixAtomicAdd,Float64=>GT.AtomixAtomicAdd,
+        Int32=>GT.AtomixAtomicAdd,UInt64=>GT.AtomixAtomicAdd,
+        ComplexF32=>GT.FieldwiseAtomicAdd,ComplexF64=>GT.FieldwiseAtomicAdd,Complex{Int32}=>GT.FieldwiseAtomicAdd,
+        Dual3=>GT.FieldwiseAtomicAdd,NestedDual=>GT.FieldwiseAtomicAdd,
+        SVector{3,Float32}=>GT.FieldwiseAtomicAdd,SMatrix{2,2,Float64,4}=>GT.FieldwiseAtomicAdd,
+        Quaternion=>GT.FieldwiseAtomicAdd,
+        MaxPlus32=>GT.CASAtomicAdd,Saturating32=>GT.CASAtomicAdd,
+        LockedBig=>GlobalLockAdd,
+        Undeclared=>GT.NoAtomicAdd,Padded=>GT.NoAtomicAdd,BigFloat=>GT.NoAtomicAdd,Bool=>GT.NoAtomicAdd,
+    ]
+    for (T,S) in styles
+        @test GT.atomic_add_style(T) isa S
+        @test GT.atomic_add_supported(T) == !(S <: GT.NoAtomicAdd)
+    end
+    # Declared fieldwise, but a field has no native atomic addition.
+    @test GT.atomic_add_style(BoolPair) isa GT.FieldwiseAtomicAdd
+    @test !GT.atomic_add_supported(BoolPair)
+    @test !GT.atomic_add_supported(Complex{BigFloat})
+    for T in (Undeclared,Padded,BoolPair,BigFloat,Complex{BigFloat})
+        err = try GT.check_atomic_add(T); nothing catch e; e end
+        @test err isa ArgumentError
+        @test occursin(string(T),err.msg) && occursin("GT.atomic_add_style",err.msg)
+    end
+    @test GT.check_atomic_add(ComplexF64) === nothing
+    @test_throws ArgumentError GT.atomic_add!(fill(zero(Undeclared),2),1,zero(Undeclared))
+    @test_throws ArgumentError GT.atomic_add!(fill(BoolPair(false,false),2),1,BoolPair(true,true))
+end
+
+@testset "Concurrent atomic adds of other element types" begin
+    n = Threads.nthreads()
+    repetitions = 2_000
+    cases = Any[
+        (Int32,Int32(3)),(UInt64,UInt64(5)),(Complex{Int32},Complex{Int32}(1,-2)),
+        (Dual3,dual3),(NestedDual,NestedDual(dual3,ForwardDiff.Partials((dual3,2dual3)))),
+        (SVector{3,Float32},SVector(1f0,2f0,3f0)),(SMatrix{2,2,Float64,4},SMatrix{2,2}(1.0,2.0,3.0,4.0)),
+        (Quaternion,Quaternion(1,2,3,4)),(MaxPlus32,MaxPlus32(1f0,1f0)),
+        (Saturating32,Saturating32(3)),(LockedBig,LockedBig(big(3))),
+    ]
+    # Exact sums (integers and halves), so the order of the additions does not matter.
+    for (T,v) in cases
+        a = fill(zero(T),5)
+        concurrent_adds!(a,v,repetitions)
+        @test all(==(repeated_sum(v,n*repetitions)),a)
+    end
+    # A saturating sum stops at typemax: the CAS loop applies the user's + to the whole value.
+    a = fill(Saturating32(typemax(UInt32)-10),2)
+    concurrent_adds!(a,Saturating32(1),repetitions)
+    @test all(x->UInt32(x) == typemax(UInt32),a)
+    # Warm hardware atomics do not allocate.
+    for (T,v) in ((Float64,1.0),(ComplexF64,1.0+2im),(Dual3,dual3),(MaxPlus32,MaxPlus32(1f0,1f0)))
+        a = fill(zero(T),2)
+        call = let a=a,v=v
+            ()->(@inbounds GT.atomic_add!(a,2,v))
+        end
+        @test no_warm_allocations(call)
+    end
+end
+
+# The compare-and-swap loop converts values to bits from their layout (Base's reinterpret
+# of structs is not folded with --check-bounds=no, a dynamic call in GPU code).
+struct TupleField
+    t::NTuple{2,Float32}
+end
+struct MixedFields
+    a::Int16
+    b::Int16
+    c::Float32
+end
+
+@testset "Compare-and-swap bits follow the layout" begin
+    for v in (MaxPlus32(1f0,-2f0),Saturating32(7),ComplexF32(1,2),Complex{Int32}(3,-4),
+            TupleField((1f0,-2f0)),MixedFields(1,-2,0.5f0),1.5,-3f0)
+        T = typeof(v)
+        U = GT.cas_bits_type(T)
+        @test GT.cas_atomic_type(T)
+        @test GT.cas_bits(U,v) === reinterpret(U,v)
+        @test GT.cas_value(T,GT.cas_bits(U,v)) === v
+    end
+end
+
+@testset "Atomic scatter skips zeros field by field" begin
+    @test GT.skip_atomic_add(0.0) && !GT.skip_atomic_add(1.0)
+    @test GT.skip_atomic_add(0.0+0.0im) && !GT.skip_atomic_add(0.0+1.0im)
+    # A dual with a zero value and nonzero partials must be added (with ForwardDiff 0.10,
+    # iszero of a Dual looks at the value only).
+    derivative = Dual3(0.0,ForwardDiff.Partials((1.0,0.0,0.0)))
+    @test GT.skip_atomic_add(zero(Dual3)) && !GT.skip_atomic_add(derivative)
+    @test !GT.skip_atomic_add(MaxPlus32(0f0,0f0)) # its zero is MaxPlus32(-Inf32,0)
+    positions = reshape(Int32[1,2,3,4],4,1)
+    nzval = zeros(Dual3,4)
+    argument = matrix_argument(nzval,positions,reshape(Int32[2,2,1,1],4,1,1))
+    values = [derivative zero(Dual3); dual3 derivative]
+    GT.contribute_element_block_atomic!(argument,values,1,0,2,2)
+    @test nzval == vec(values)
+end
+
+# A type GT already supports can be given another style: the method for the concrete
+# type is more specific than GT's. It is global (all assemblies of the session), so it
+# is removed again at the end. Complex{Int32}: exact sums, used by no other test.
+function custom_style_checks(::Type{T},v,::Type{S}) where {T,S}
+    n,repetitions = Threads.nthreads(),2_000
+    @test GT.atomic_add_style(T) isa S
+    @test GT.atomic_add_supported(T)
+    @test all(==(n*repetitions*v),concurrent_adds!(fill(zero(T),5),v,repetitions))
+    # The element CSC scatter dispatches on the new style too.
+    positions = repeat(reshape(Int32[1,2,0,3],4,1),1,4)
+    nzval = zeros(T,3)
+    concurrent_matrix!(matrix_argument(nzval,positions,reshape(Int32[2,2,1,1],4,1,1)),
+        fill(v,2,2),repetitions)
+    @test nzval == fill(T(4repetitions*n)*v,3)
+end
+
+@testset "Custom atomic add of a supported type" begin
+    T = Complex{Int32}
+    @test GT.atomic_add_style(T) isa GT.FieldwiseAtomicAdd
+    for S in (GT.CASAtomicAdd,SplitComplexAdd)
+        # A testset body runs in one world age: call the checks in the latest one.
+        @eval GT.atomic_add_style(::Type{$T}) = $S()
+        try
+            Base.invokelatest(custom_style_checks,T,T(1,-2),S)
+        finally
+            Base.delete_method(which(GT.atomic_add_style,(Type{T},)))
+        end
+    end
+    @test Base.invokelatest(GT.atomic_add_style,T) isa GT.FieldwiseAtomicAdd
 end
 
 end # module
