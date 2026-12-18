@@ -175,6 +175,26 @@ end
     end
 end
 
+# Generated names are numbered per code generation, so a repeated assembly reuses the
+# compiled host code (GT.EVALUATED_EXPRS) and with it the compiled kernel.
+@testset "Repeated CUDA code generation reuses compiled code" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    Vv = GT.lagrange_space(omega,1;tensor_size=Val((3,)))
+    measure = GT.measure(omega,2)
+    a_scalar = (u,v)->GT.∫(x->dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x)),measure)
+    a_vector = (u,v)->GT.∫(x->dot(ForwardDiff.jacobian(u,x),ForwardDiff.jacobian(v,x)),measure)
+    for (a,U) in ((a_scalar,V),(a_vector,Vv))
+        expected = GT.assemble_matrix(a,Float64,U,U;assembly_method)
+        A = GT.assemble_matrix(a,Float64,U,U;execution=GT.CUDAExecution(),assembly_method)
+        n = length(GT.EVALUATED_EXPRS)
+        B = GT.assemble_matrix(a,Float64,U,U;execution=GT.CUDAExecution(),assembly_method)
+        @test length(GT.EVALUATED_EXPRS) == n
+        @test SparseMatrixCSC(B) ≈ expected rtol=2e-11 atol=1e-12
+    end
+end
+
 @testset "Generated CUDA parameters, overlapping subsets and constrained DOFs" begin
     for k in (1,2),dirichlet in (false,true)
         mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)

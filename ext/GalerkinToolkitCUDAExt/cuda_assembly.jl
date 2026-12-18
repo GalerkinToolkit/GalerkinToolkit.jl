@@ -91,9 +91,11 @@ end
 # Loops over the compile-time block shape: a dimension up to MAX_UNROLL_SIZE is unrolled,
 # a larger one is a loop with constant bounds. The generated bodies are plain Julia
 # expressions (no GT pass reads them), so they are built without the GT.ast_* wrappers.
+# The row and column loops have distinct index names (a row loop repeated for each
+# unrolled column reuses its name, sequentially).
 function scatter_loop(body,name,n,::Type{T}) where T
     n <= GT.MAX_UNROLL_SIZE && return Expr(:block,(body(T(i)) for i in 0:n-1)...)
-    i = gensym(name)
+    i = Symbol(name,"_index")
     quote
         $i = $(zero(T))
         while $i < $(T(n))

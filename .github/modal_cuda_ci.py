@@ -50,27 +50,25 @@ image = (
     )
     # Resolve dependencies, pin CUDA runtime artifacts, and precompile all
     # third-party packages on CPU during image build.
+    # Keep each command single-line because Modal emits one Dockerfile RUN line per entry.
     .run_commands(
         f"mkdir -p {WORKSPACE_DIR}/src {WORKSPACE_DIR}/ext /opt/cuda_env",
-        f"printf 'module GalerkinToolkit end\\n' > {WORKSPACE_DIR}/src/GalerkinToolkit.jl",
-        f"printf 'module GalerkinToolkitCUDAExt end\\n' > {WORKSPACE_DIR}/ext/GalerkinToolkitCUDAExt.jl",
-        f"""julia --project={WORKSPACE_DIR}/test/cuda -e '
-            using Pkg
-            Pkg.develop(path="{WORKSPACE_DIR}")
-            Pkg.instantiate(; allow_autoprecomp=false)
-            using CUDA
-            CUDA.set_runtime_version!(v"{CUDA_RUNTIME_VERSION}")
-        '""",
-        f"""julia --project={WORKSPACE_DIR}/test/cuda -e '
-            using Pkg
-            Pkg.precompile()
-            using CUDA
-            try
-                CUDA.precompile_runtime()
-            catch err
-                @warn "Skipping CUDA.precompile_runtime() during CPU image build" exception=err
-            end
-        '""",
+        f"echo 'module GalerkinToolkit end' > {WORKSPACE_DIR}/src/GalerkinToolkit.jl",
+        f"echo 'module GalerkinToolkitCUDAExt end' > {WORKSPACE_DIR}/ext/GalerkinToolkitCUDAExt.jl",
+        (
+            f"julia --project={WORKSPACE_DIR}/test/cuda -e '"
+            f'using Pkg; Pkg.develop(path="{WORKSPACE_DIR}"); '
+            "Pkg.instantiate(; allow_autoprecomp=false); "
+            f'using CUDA; CUDA.set_runtime_version!(v"{CUDA_RUNTIME_VERSION}")'
+            "'"
+        ),
+        (
+            f"julia --project={WORKSPACE_DIR}/test/cuda -e '"
+            "using Pkg; Pkg.precompile(); using CUDA; "
+            "try; CUDA.precompile_runtime(); catch err; "
+            '@warn "Skipping CUDA.precompile_runtime() during CPU image build" exception=err; end'
+            "'"
+        ),
         f"cp {WORKSPACE_DIR}/test/cuda/Manifest.toml /opt/cuda_env/Manifest.toml",
         f"cp {WORKSPACE_DIR}/test/cuda/LocalPreferences.toml /opt/cuda_env/LocalPreferences.toml",
         f"rm -rf {WORKSPACE_DIR}",

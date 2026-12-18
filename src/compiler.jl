@@ -35,6 +35,44 @@ end
 
 const EVALUATED_EXPRS = Dict{Tuple{Expr,Bool},Any}()
 
+# Fresh names in generated code. A code generation (generate_assemble_matrices and the other
+# generate_* functions) numbers its names from 1, so the same generation gives the same
+# expression and EVALUATED_EXPRS reuses its compiled code; gensym names differ on every call.
+mutable struct CodegenNames
+    count::Int
+end
+
+const CODEGEN_NAMES_KEY = :GalerkinToolkit_codegen_names
+
+"""
+    with_codegen_names(f)
+
+Run the code generation `f()` with its own numbering of the names from [`codegen_name`](@ref),
+starting at 1. Nested code generations number their names separately.
+"""
+with_codegen_names(f) = task_local_storage(f,CODEGEN_NAMES_KEY,CodegenNames(0))
+
+# Outside a code generation (e.g. a pass called on its own), names are numbered process-wide:
+# unique, but not repeatable.
+const UNSCOPED_CODEGEN_NAMES = Threads.Atomic{Int}(0)
+
+"""
+    codegen_name(prefix) -> Symbol
+
+A fresh name `prefix__n` for generated code, `n` counted in the current code generation
+(see [`with_codegen_names`](@ref)), or `prefix__un` outside of one. No other GT names
+contain a double underscore (e.g. `var_n`, `tensor_factor_n`, `captured_arg_n`).
+"""
+function codegen_name(prefix)
+    names = get(task_local_storage(),CODEGEN_NAMES_KEY,nothing)
+    if names === nothing
+        Symbol(prefix,"__u",Threads.atomic_add!(UNSCOPED_CODEGEN_NAMES,1)+1)
+    else
+        names.count += 1
+        Symbol(prefix,"__",names.count)
+    end
+end
+
 function evaluate(expr,captured_data,execution::AbstractAssemblyExecution=SerialExecution())
     fastmath = assembly_fastmath(execution)
     f = get!(EVALUATED_EXPRS,(expr,fastmath)) do
@@ -1051,7 +1089,7 @@ end
 # to names, lifted before the integrand by ast_lift_blocks.
 function expression(term::TensorLagrangeTerm)
     (scalar,component,field,the_field,face_around,the_face_around) = map(expression,dependencies(term))
-    factor,shape = gensym(:tensor_factor),gensym(:tensor_shape)
+    factor,shape = codegen_name(:tensor_factor),codegen_name(:tensor_shape)
     entry(c,x) = :(ifelse($component == $c,$x,zero($x)))
     entries = if term.func === value
         [entry(c,factor) for c in 1:prod(term.size)]
@@ -1230,7 +1268,7 @@ Base.isfinite(::SymbolicEntry) = throw(SymbolicBranchError(:isfinite))
 function tensor_lagrange_symbolic_entries(term::TensorLagrangeTerm,bindings=nothing)
     (scalar,component,field,the_field,face_around,the_face_around) = dependencies(term)
     if bindings !== nothing
-        name = gensym(:tensor_factor)
+        name = codegen_name(:tensor_factor)
         push!(bindings,name => scalar)
         scalar = leaf_term(name;prototype=prototype(scalar))
     end
@@ -1330,7 +1368,7 @@ function symbolic_argument(term,bindings)
     (p isa Number || p isa StaticArray) || return nothing
     # Bound to a name, as the scalar factors, unless a leaf.
     if !(term isa LeafTerm)
-        name = gensym(:tensor_factor)
+        name = codegen_name(:tensor_factor)
         push!(bindings,name => term)
         term = leaf_term(name;prototype=p)
     end
@@ -1722,14 +1760,15 @@ end
 # TODO: work on ScalarAssemblyTerm, SampleTerm, FaceContributionTerm, ... after the matrix and vector assembly is done
 # Later we need to review the testing for the older version
 function generate_assemble_scalar(execution::SerialExecution,contribution::DomainContribution;parameters=())
-    term_0 = write_assemble_scalar(contribution)
-    term_1 = optimize(term_0)
-    term_2 = parametrize(term_1,parameters...)
-    term_3, captured_data = capture(term_2)
-    expr_0 = expression(term_3)
-    expr_1 = statements_expr(expr_0)
-    f = evaluate(expr_1,captured_data,execution)
-    f
+    with_codegen_names() do
+        term_0 = write_assemble_scalar(contribution)
+        term_1 = optimize(term_0)
+        term_2 = parametrize(term_1,parameters...)
+        term_3, captured_data = capture(term_2)
+        expr_0 = expression(term_3)
+        expr_1 = statements_expr(expr_0)
+        evaluate(expr_1,captured_data,execution)
+    end
 end
 
 function write_assemble_scalar(contribution::DomainContribution)
@@ -1762,11 +1801,13 @@ prepare function per contribution, in order.
 function generate_assemble_vectors(execution::AbstractAssemblyExecution,
         contributions,space::AbstractSpace,allocations;
         parameters=(),optimize_options=nothing)
-    terms = map(contributions,allocations) do contribution,allocation
-        optimize(write_assemble_vector(contribution,space;optimize_options,allocation))
+    with_codegen_names() do
+        terms = map(contributions,allocations) do contribution,allocation
+            optimize(write_assemble_vector(contribution,space;optimize_options,allocation))
+        end
+        fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
+            workspaces=assembly_uses_workers(execution))
     end
-    fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
-        workspaces=assembly_uses_workers(execution))
 end
 
 function write_assemble_vector(contribution::DomainContribution,space::AbstractSpace;optimize_options=nothing,allocation=nothing)
@@ -1803,20 +1844,24 @@ function per contribution, in order. The CUDA extension adds a method for
 """
 function generate_assemble_matrices(execution::Union{SerialExecution,CPUThreadedExecution},
         contributions,trial_space,test_space,prototypes;parameters=(),optimize_options=nothing)
-    terms = map(contributions,prototypes) do contribution,prototype
-        optimize(write_assemble_matrix(contribution,trial_space,test_space;
-            optimize_options,allocation=prototype,workspace_backend=execution))
+    with_codegen_names() do
+        terms = map(contributions,prototypes) do contribution,prototype
+            optimize(write_assemble_matrix(contribution,trial_space,test_space;
+                optimize_options,allocation=prototype,workspace_backend=execution))
+        end
+        fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
+            workspaces=assembly_uses_workers(execution))
     end
-    fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
-        workspaces=assembly_uses_workers(execution))
 end
 
 function generate_assemble_matrix_impl(contribution::DomainContribution,space_trial::AbstractSpace,space_test::AbstractSpace;
         parameters=(),optimize_options=nothing,allocation=nothing,workspaces=false,workspace_backend=nothing)
-    term = optimize(write_assemble_matrix(contribution,space_trial,space_test;
-        optimize_options,allocation,workspace_backend))
-    execution = something(workspace_backend,SerialExecution())
-    only(fuse_assembly_terms(execution,(term,),(GT.domain(contribution),),parameters;workspaces))
+    with_codegen_names() do
+        term = optimize(write_assemble_matrix(contribution,space_trial,space_test;
+            optimize_options,allocation,workspace_backend))
+        execution = something(workspace_backend,SerialExecution())
+        only(fuse_assembly_terms(execution,(term,),(GT.domain(contribution),),parameters;workspaces))
+    end
 end
 
 
@@ -1892,14 +1937,15 @@ end
 
 #TODO: code generation
 function generate_sample(f,quadrature::AbstractQuadrature;parameters=())
-    term_0 = write_sample(f,quadrature)
-    term_1 = optimize(term_0)
-    term_2 = parametrize(term_1,parameters...)
-    term_3, captured_data = capture(term_2)
-    expr_0 = expression(term_3)
-    expr_1 = statements_expr(expr_0)
-    f = evaluate(expr_1,captured_data)
-    f
+    with_codegen_names() do
+        term_0 = write_sample(f,quadrature)
+        term_1 = optimize(term_0)
+        term_2 = parametrize(term_1,parameters...)
+        term_3, captured_data = capture(term_2)
+        expr_0 = expression(term_3)
+        expr_1 = statements_expr(expr_0)
+        evaluate(expr_1,captured_data)
+    end
 end
 
 function write_sample(f,quadrature::AbstractQuadrature)
@@ -1962,14 +2008,15 @@ function sample_loop!(face_point_w,face_point_v)
 end
 
 function generate_assemble_face_contribution(execution::SerialExecution,contribution::DomainContribution;parameters=())
-    term_0 = write_assemble_face_contribution(contribution)
-    term_1 = optimize(term_0)
-    term_2 = parametrize(term_1,parameters...)
-    term_3, captured_data = capture(term_2)
-    expr_0 = expression(term_3)
-    expr_1 = statements_expr(expr_0)
-    f = evaluate(expr_1,captured_data,execution)
-    f
+    with_codegen_names() do
+        term_0 = write_assemble_face_contribution(contribution)
+        term_1 = optimize(term_0)
+        term_2 = parametrize(term_1,parameters...)
+        term_3, captured_data = capture(term_2)
+        expr_0 = expression(term_3)
+        expr_1 = statements_expr(expr_0)
+        evaluate(expr_1,captured_data,execution)
+    end
 end
 
 function write_assemble_face_contribution(contribution::DomainContribution)
@@ -2587,7 +2634,7 @@ function statements_expr(node)
                 end
                 block = Expr(:block)
 
-                scope = (length(args) > 0) ? args[1] : gensym()
+                scope = (length(args) > 0) ? args[1] : codegen_name(:scope)
                 scope_level[scope] = depth + 1
                 scope_rank[scope] = 0                
                 scope_block[scope] = block

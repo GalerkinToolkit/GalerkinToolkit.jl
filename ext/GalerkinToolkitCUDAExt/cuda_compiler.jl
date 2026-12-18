@@ -172,7 +172,7 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
         foreach(dim -> symbols!(dim_names,dim),dims)
         any(name -> get(scopes,name,0) != 0 || name in private_names,dim_names) &&
             throw(ArgumentError("CUDA assembly requires parameter-independent scratch dimensions"))
-        shape = GT.ast_leaf(gensym(:scratch_shape))
+        shape = GT.ast_leaf(GT.codegen_name(:scratch_shape))
         descriptor = GT.ast_call(GT.ast_leaf(cuda_scratch_shape),dims...)
         push!(host_descriptors,GT.ast_definition(shape,descriptor))
         GT.ast_definition(binding,GT.ast_call(GT.ast_leaf(constructor),element_type,shape))
@@ -182,7 +182,7 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
 
     argument_nodes(args) = GT.ast_leaf_value(args) isa Symbol ? (args,) : GT.ast_children(args)
     allocation,worker = GT.ast_children(first(GT.ast_children(kernel)))
-    data,params = GT.ast_leaf(gensym(:data)),GT.ast_leaf(gensym(:parameters))
+    data,params = GT.ast_leaf(GT.codegen_name(:data)),GT.ast_leaf(GT.codegen_name(:parameters))
     parameter_args = first(GT.ast_children(parameters))
     parameter_bindings = [GT.ast_definition(node,GT.ast_index(params,GT.ast_leaf(i)))
         for (i,node) in enumerate(argument_nodes(parameter_args))]
@@ -197,7 +197,7 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
     inputs = unique(GT.ast_leaf_value,filter(node -> GT.ast_leaf_value(node) in used,candidates))
     # Fresh local names are essential: assigning an outer preparation binding
     # inside a nested lambda would capture a Core.Box instead of a device value.
-    locals = Dict(name => GT.ast_leaf(gensym(name)) for name in map(GT.ast_leaf_value,inputs))
+    locals = Dict(name => GT.ast_leaf(GT.codegen_name(name)) for name in map(GT.ast_leaf_value,inputs))
     function rename(node)
         name = GT.ast_leaf_value(node)
         name isa Symbol && return get(locals,name,node)
@@ -240,8 +240,10 @@ end
 
 function GT.generate_assemble_matrices(execution::GT.CUDAExecution,contributions,trial_space,test_space,
         prototypes;parameters=(),optimize_options=nothing)
-    prepared = generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
-        parameters,optimize_options)
+    prepared = GT.with_codegen_names() do
+        generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
+            parameters,optimize_options)
+    end
     devices = Adapt.adapt(SharedCuArrayAdaptor(),prepared)
     for device in devices
         isbitstype(typeof(CUDA.cudaconvert(device))) || throw(ArgumentError(
