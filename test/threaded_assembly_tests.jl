@@ -549,21 +549,51 @@ end
     end
 end
 
-@testset "Threaded assembly rejects types without atomic addition" begin
-    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+# The exception of a failed worker, unwrapped.
+function root_exception(e)
+    while e isa CompositeException || e isa TaskFailedException
+        e = e isa CompositeException ? first(e.exceptions) : e.task.exception
+    end
+    e
+end
+
+const BIG_LOCK = ReentrantLock()
+
+function locked_big_assembly(a,l,V,expected_A,expected_b)
+    A,cache = GT.assemble_matrix(a,BigFloat,V,V;assembly_method=matrix_method,
+        execution=GT.CPUThreadedExecution(workers=4),reuse=Val(true))
+    @test eltype(A) === BigFloat
+    @test A ≈ expected_A
+    @test GT.update_matrix!(A,cache) ≈ expected_A
+    b = GT.assemble_vector(l,BigFloat,V;execution=GT.CPUThreadedExecution(workers=4))
+    @test b ≈ expected_b
+end
+
+# Without an atomic addition for the element type, threaded assembly fails at the first one;
+# an atomic_add! method for the type (here a lock, for BigFloat) makes it work.
+@testset "Threaded assembly with an atomic_add! method of the element type" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,3))
     omega = GT.interior(mesh)
-    V = GT.lagrange_space(omega,1)
-    measure = GT.measure(omega,2)
+    V = GT.lagrange_space(omega,2)
+    measure = GT.measure(omega,4)
     a = (u,v)->GT.∫(x->u(x)*v(x),measure)
     l = v->GT.∫(x->v(x),measure)
-    err = try
-        GT.assemble_matrix(a,BigFloat,V,V;execution=GT.CPUThreadedExecution(workers=2))
-        nothing
-    catch e
-        e
+    for assemble in (()->GT.assemble_matrix(a,BigFloat,V,V;execution=GT.CPUThreadedExecution(workers=2)),
+            ()->GT.assemble_vector(l,BigFloat,V;execution=GT.CPUThreadedExecution(workers=2)))
+        err = try assemble(); nothing catch e; root_exception(e) end
+        @test err isa ArgumentError && occursin("GT.atomic_add!(a::AbstractArray{BigFloat}, i, v)",err.msg)
     end
-    @test err isa ArgumentError && occursin("BigFloat",err.msg)
-    @test_throws ArgumentError GT.assemble_vector(l,BigFloat,V;execution=GT.CPUThreadedExecution(workers=2))
+    expected_A = GT.assemble_matrix(a,BigFloat,V,V;assembly_method=matrix_method)
+    expected_b = GT.assemble_vector(l,BigFloat,V)
+    @eval function GT.atomic_add!(a::AbstractArray{BigFloat},i,v)
+        @lock BIG_LOCK a[i] += v
+        nothing
+    end
+    try
+        Base.invokelatest(locked_big_assembly,a,l,V,expected_A,expected_b)
+    finally
+        Base.delete_method(which(GT.atomic_add!,(AbstractArray{BigFloat},Any,Any)))
+    end
 end
 
 end # module

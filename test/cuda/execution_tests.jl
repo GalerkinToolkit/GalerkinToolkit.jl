@@ -109,12 +109,13 @@ function custom_style_assembly(a,::Type{T},V,expected,rtol) where T
 end
 
 # The generated kernel scatters with a style given to a supported type; the override is
-# global, so it is removed again.
+# global, so it is removed again. Order 1: the mass term's per-thread table of order 2
+# hexahedra does not fit on GPUs with less memory (315 KiB per thread for ComplexF32).
 @testset "Generated CUDA assembly with a custom atomic style" begin
-    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
     omega = GT.interior(mesh)
-    V = GT.lagrange_space(omega,2)
-    measure = GT.measure(omega,4)
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
     a = (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x))+
         (0.5+3im)*u(x)*v(x),measure)
     expected = GT.assemble_matrix(a,ComplexF64,V,V;assembly_method)
@@ -128,19 +129,50 @@ end
     end
 end
 
-@testset "CUDA assembly rejects types without atomic addition" begin
-    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
-    omega = GT.interior(mesh)
-    V = GT.lagrange_space(omega,1)
-    measure = GT.measure(omega,2)
-    a = (u,v)->GT.∫(x->u(x)*v(x),measure)
-    err = try
-        GT.assemble_matrix(a,BigFloat,V,V;execution=GT.CUDAExecution(),assembly_method)
+# An atomic_add! method for the element type (the general way): device code, the real and
+# imaginary parts as two Atomix additions. Removed again at the end.
+function direct_overload_assembly(a,V,expected)
+    A = GT.assemble_matrix(a,ComplexF64,V,V;execution=GT.CUDAExecution(),assembly_method)
+    @test SparseMatrixCSC(A) ≈ expected rtol=2e-11
+end
+
+# Without an atomic addition for the element type, the generated kernel does not compile.
+function failed_assembly(a,V)
+    try
+        GT.assemble_matrix(a,ComplexF32,V,V;execution=GT.CUDAExecution(),assembly_method)
         nothing
     catch e
         e
     end
-    @test err isa ArgumentError && occursin("BigFloat",err.msg)
+end
+
+@testset "Generated CUDA assembly with an atomic_add! method of the element type" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
+    a = (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x))+
+        (0.5+3im)*u(x)*v(x),measure)
+    expected = GT.assemble_matrix(a,ComplexF64,V,V;assembly_method)
+    @eval Base.@propagate_inbounds function GT.atomic_add!(a::AbstractArray{ComplexF64},i,v)
+        parts = reinterpret(Float64,a)
+        GT.Atomix.@atomic :monotonic parts[2i-1] += real(v)
+        GT.Atomix.@atomic :monotonic parts[2i] += imag(v)
+        nothing
+    end
+    try
+        Base.invokelatest(direct_overload_assembly,a,V,expected)
+    finally
+        Base.delete_method(which(GT.atomic_add!,(AbstractArray{ComplexF64},Any,Any)))
+    end
+    @eval GT.atomic_add_style(::Type{ComplexF32}) = GT.NoAtomicAdd()
+    try
+        err = Base.invokelatest(failed_assembly,a,V)
+        @test err !== nothing
+        @test occursin("atomic_add!",sprint(showerror,err))
+    finally
+        Base.delete_method(which(GT.atomic_add_style,(Type{ComplexF32},)))
+    end
 end
 
 @testset "Generated CUDA parameters, overlapping subsets and constrained DOFs" begin

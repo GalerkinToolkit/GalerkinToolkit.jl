@@ -227,13 +227,6 @@ end
 
 assembly_uses_workers(::CUDAExecution) = false
 
-# Executions with concurrent writers add with GT.atomic_add!: reject an element type without
-# an atomic addition before generating code (inside a GPU kernel it fails without a message).
-assembly_uses_atomics(::AbstractAssemblyExecution) = false
-assembly_uses_atomics(::Union{CPUThreadedExecution,CUDAExecution}) = true
-check_assembly_eltype(execution,::Type{T}) where T =
-    assembly_uses_atomics(execution) ? check_atomic_add(T) : nothing
-
 assembly_fastmath(::AbstractAssemblyExecution) = true
 assembly_fastmath(execution::Union{SerialExecution,CPUThreadedExecution,CUDAExecution}) = execution.fastmath
 
@@ -600,7 +593,6 @@ function assemble_vector(f,::Type{T},space;
     ) where T
 
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
-    check_assembly_eltype(execution,T)
     threaded = assembly_uses_workers(execution)
     arg = 1
     dv = form_argument_quantity(space,arg)
@@ -714,7 +706,6 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
     validate_matrix_assembly(execution)
     validate_matrix_parameters(execution,parameters)
-    check_assembly_eltype(execution,T)
     threaded = assembly_uses_workers(execution)
     arg_test = 1
     arg_trial = 2

@@ -281,8 +281,8 @@ struct BoolPair
 end
 GT.atomic_add_style(::Type{BoolPair}) = GT.FieldwiseAtomicAdd()
 
-# A user style for a type of its own: a lock per array, CPU only, for a type no hardware
-# atomic can add (BigFloat is not isbits).
+# A type of the user's own with its own atomic_add! method (the general way): a lock,
+# CPU only, for a type no hardware atomic can add (BigFloat is not isbits).
 struct LockedBig
     x::BigFloat
 end
@@ -291,10 +291,8 @@ Base.zero(::Type{LockedBig}) = LockedBig(big(0))
 Base.zero(::LockedBig) = zero(LockedBig)
 Base.iszero(a::LockedBig) = iszero(a.x)
 Base.:(==)(a::LockedBig,b::LockedBig) = a.x == b.x
-struct GlobalLockAdd <: GT.AtomicAddStyle end
 const BIG_LOCK = ReentrantLock()
-GT.atomic_add_style(::Type{LockedBig}) = GlobalLockAdd()
-function GT.atomic_add!(::GlobalLockAdd,a,i,v)
+function GT.atomic_add!(a::AbstractArray{LockedBig},i,v)
     @lock BIG_LOCK a[i] += v
     nothing
 end
@@ -334,25 +332,22 @@ const NestedDual = ForwardDiff.Dual{Nothing,Dual3,2}
         SVector{3,Float32}=>GT.FieldwiseAtomicAdd,SMatrix{2,2,Float64,4}=>GT.FieldwiseAtomicAdd,
         Quaternion=>GT.FieldwiseAtomicAdd,
         MaxPlus32=>GT.CASAtomicAdd,Saturating32=>GT.CASAtomicAdd,
-        LockedBig=>GlobalLockAdd,
         Undeclared=>GT.NoAtomicAdd,Padded=>GT.NoAtomicAdd,BigFloat=>GT.NoAtomicAdd,Bool=>GT.NoAtomicAdd,
+        # Its atomic_add! method is used instead of a style.
+        LockedBig=>GT.NoAtomicAdd,
     ]
     for (T,S) in styles
         @test GT.atomic_add_style(T) isa S
-        @test GT.atomic_add_supported(T) == !(S <: GT.NoAtomicAdd)
     end
-    # Declared fieldwise, but a field has no native atomic addition.
+    # Without an implementation (BoolPair: declared fieldwise, but a field has no native atomic
+    # addition), the first atomic addition throws.
     @test GT.atomic_add_style(BoolPair) isa GT.FieldwiseAtomicAdd
-    @test !GT.atomic_add_supported(BoolPair)
-    @test !GT.atomic_add_supported(Complex{BigFloat})
-    for T in (Undeclared,Padded,BoolPair,BigFloat,Complex{BigFloat})
-        err = try GT.check_atomic_add(T); nothing catch e; e end
+    for v in (zero(Undeclared),Padded(1,2),BoolPair(true,true),big(1.0),complex(big(1.0)))
+        T = typeof(v)
+        err = try GT.atomic_add!(fill(v,2),1,v); nothing catch e; e end
         @test err isa ArgumentError
-        @test occursin(string(T),err.msg) && occursin("GT.atomic_add_style",err.msg)
+        @test occursin(string(T),err.msg) && occursin("GT.atomic_add!(a::AbstractArray{$T}, i, v)",err.msg)
     end
-    @test GT.check_atomic_add(ComplexF64) === nothing
-    @test_throws ArgumentError GT.atomic_add!(fill(zero(Undeclared),2),1,zero(Undeclared))
-    @test_throws ArgumentError GT.atomic_add!(fill(BoolPair(false,false),2),1,BoolPair(true,true))
 end
 
 @testset "Concurrent atomic adds of other element types" begin
@@ -429,7 +424,6 @@ end
 function custom_style_checks(::Type{T},v,::Type{S}) where {T,S}
     n,repetitions = Threads.nthreads(),2_000
     @test GT.atomic_add_style(T) isa S
-    @test GT.atomic_add_supported(T)
     @test all(==(n*repetitions*v),concurrent_adds!(fill(zero(T),5),v,repetitions))
     # The element CSC scatter dispatches on the new style too.
     positions = repeat(reshape(Int32[1,2,0,3],4,1),1,4)
@@ -452,6 +446,45 @@ end
         end
     end
     @test Base.invokelatest(GT.atomic_add_style,T) isa GT.FieldwiseAtomicAdd
+end
+
+# The same with an atomic_add! method for the type, which is more specific than GT's.
+const DIRECT_CALLS = Threads.Atomic{Int}(0)
+
+function direct_overload_checks(::Type{T},v) where T
+    n,repetitions = Threads.nthreads(),2_000
+    DIRECT_CALLS[] = 0
+    @test all(==(n*repetitions*v),concurrent_adds!(fill(zero(T),5),v,repetitions))
+    @test DIRECT_CALLS[] == 5n*repetitions
+    positions = repeat(reshape(Int32[1,2,0,3],4,1),1,4)
+    nzval = zeros(T,3)
+    DIRECT_CALLS[] = 0
+    concurrent_matrix!(matrix_argument(nzval,positions,reshape(Int32[2,2,1,1],4,1,1)),
+        fill(v,2,2),repetitions)
+    @test nzval == fill(T(4repetitions*n)*v,3)
+    @test DIRECT_CALLS[] == 12n*repetitions # 3 of the 4 entries per face have a position
+end
+
+@testset "Custom atomic_add! method of a supported type" begin
+    T = Complex{Int32}
+    @eval Base.@propagate_inbounds function GT.atomic_add!(a::AbstractArray{$T},i,v)
+        Threads.atomic_add!(DIRECT_CALLS,1)
+        GT.atomic_add!(SplitComplexAdd(),a,i,convert($T,v))
+    end
+    try
+        Base.invokelatest(direct_overload_checks,T,T(1,-2))
+    finally
+        Base.delete_method(which(GT.atomic_add!,(AbstractArray{T},Any,Any)))
+    end
+end
+
+@testset "Element CSC scatter with an atomic_add! method of a user type" begin
+    n,repetitions = Threads.nthreads(),200
+    positions = repeat(reshape(Int32[1,2,0,3],4,1),1,4)
+    nzval = fill(zero(LockedBig),3)
+    concurrent_matrix!(matrix_argument(nzval,positions,reshape(Int32[2,2,1,1],4,1,1)),
+        fill(LockedBig(big(3)),2,2),repetitions)
+    @test all(==(LockedBig(big(12repetitions*n))),nzval)
 end
 
 end # module

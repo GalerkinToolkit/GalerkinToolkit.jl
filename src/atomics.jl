@@ -3,14 +3,11 @@
 """
     abstract type AtomicAddStyle
 
-How [`atomic_add!`](@ref) adds values of an element type, as chosen by
-[`atomic_add_style`](@ref). The built-in styles are [`AtomixAtomicAdd`](@ref),
-[`FieldwiseAtomicAdd`](@ref), [`CASAtomicAdd`](@ref) and [`NoAtomicAdd`](@ref).
-
-A new strategy is a subtype `S` of `AtomicAddStyle` with a method
-`GT.atomic_add!(::S, a, i, v)` that adds `v` (already converted to `eltype(a)`)
-to `a[i]` atomically, and a method of `atomic_add_style` that selects `S`. The
-method runs in device code for GPU execution.
+The implementations of [`atomic_add!`](@ref) for an element type, as chosen by
+[`atomic_add_style`](@ref): [`AtomixAtomicAdd`](@ref), [`FieldwiseAtomicAdd`](@ref),
+[`CASAtomicAdd`](@ref) and [`NoAtomicAdd`](@ref). Declaring a style reuses an
+implementation for a type of your own; a method of `atomic_add!` for the type is
+the general way to add one.
 """
 abstract type AtomicAddStyle end
 
@@ -47,7 +44,8 @@ struct CASAtomicAdd <: AtomicAddStyle end
 """
     NoAtomicAdd()
 
-No atomic addition for the type: threaded and GPU assembly reject it.
+No atomic addition for the type: [`atomic_add!`](@ref) throws an `ArgumentError`
+(on the CPU; in a GPU kernel it does not compile).
 """
 struct NoAtomicAdd <: AtomicAddStyle end
 
@@ -55,10 +53,10 @@ const AtomixNativeType = Union{Base.BitInteger,Float16,Float32,Float64}
 
 # Defined before the generators below, which call it.
 function no_atomic_add_message(::Type{T}) where T
-    "No atomic addition for element type $T, needed by threaded and GPU assembly. " *
-    "For an isbits type whose + adds every primitive field independently (all of them " *
-    "integers or Float16/32/64), define GT.atomic_add_style(::Type{$T}) = GT.FieldwiseAtomicAdd(). " *
-    "Otherwise define a style of your own with a method of GT.atomic_add!(style, a, i, v)."
+    "No atomic addition for element type $T (threaded and GPU assembly add atomically). " *
+    "Add a method GT.atomic_add!(a::AbstractArray{$T}, i, v) that adds v to a[i] atomically, " *
+    "or, if + adds every primitive field of $T independently (all of them integers or " *
+    "Float16/32/64), define GT.atomic_add_style(::Type{$T}) = GT.FieldwiseAtomicAdd()."
 end
 
 # The primitive fields (byte offset, getfield path, type) of the layout of T, in order.
@@ -132,9 +130,22 @@ atomic_add_style(::Type{T}) where T = default_atomic_add_style(T)
 """
     atomic_add!(a, i, v)
 
-Add `v`, converted to `eltype(a)`, to `a[i]` atomically, with the strategy
-`atomic_add_style(eltype(a))`. Used by every atomic assembly scatter, on the CPU
-and in GPU kernels. Inherits the caller's `@inbounds`.
+Add `v` to `a[i]` atomically. Every atomic assembly scatter calls it: threaded CPU
+assembly and the GPU kernels. This method converts `v` to `eltype(a)` and uses the
+implementation `atomic_add_style(eltype(a))`; it inherits the caller's `@inbounds`.
+
+Integers and `Float16/32/64` (native atomics), `Complex`, `ForwardDiff.Dual` and
+`StaticArrays.SArray` (one atomic per field) and other isbits types of 4 or 8 bytes
+without padding (a compare-and-swap loop) work as they are. For another element type
+`MyT`, either
+
+  - add a method, e.g. `Base.@propagate_inbounds GT.atomic_add!(a::AbstractArray{MyT}, i, v) = ...`;
+    it receives `v` as given (not converted) and, for GPU assembly, runs in the kernel, or
+  - if `+` on `MyT` adds every primitive field independently, reuse the fieldwise
+    implementation: `GT.atomic_add_style(::Type{MyT}) = GT.FieldwiseAtomicAdd()`.
+
+Otherwise the first atomic addition fails: an `ArgumentError` on the CPU, a kernel
+compilation error on the GPU.
 """
 Base.@propagate_inbounds function atomic_add!(a,i,v)
     T = eltype(a)
@@ -211,21 +222,4 @@ end
         :(iszero($(foldl((e,k)->:(getfield($e,$k)),path;init=:v))))
     end
     isempty(checks) ? true : foldl((a,b)->:($a && $b),checks)
-end
-
-"""
-    atomic_add_supported(::Type{T}) -> Bool
-
-Whether threaded and GPU assembly can add values of type `T` atomically. Styles
-defined outside GalerkinToolkit are trusted.
-"""
-atomic_add_supported(::Type{T}) where T = atomic_add_supported(atomic_add_style(T),T)
-atomic_add_supported(::AtomicAddStyle,::Type) = true
-atomic_add_supported(::NoAtomicAdd,::Type) = false
-atomic_add_supported(::FieldwiseAtomicAdd,::Type{T}) where T = fieldwise_atomic_type(T)
-atomic_add_supported(::CASAtomicAdd,::Type{T}) where T = cas_atomic_type(T)
-
-function check_atomic_add(::Type{T}) where T
-    atomic_add_supported(T) || throw(ArgumentError(no_atomic_add_message(T)))
-    nothing
 end
