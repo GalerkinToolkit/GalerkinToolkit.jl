@@ -43,6 +43,158 @@ CUDA.allowscalar(false)
     end
 end
 
+@testset "Generated CUDA complex matrix assembly" begin
+    # At order 3 the form has no mass term: with it, the generated kernel keeps an
+    # n_dofs x n_dofs x n_points table per thread, which does not fit (real types too; the
+    # real CG tests above use the gradient term alone at every order).
+    for (simplexify,k) in ((true,1),(true,2),(true,3),(false,3)), T in (ComplexF32,ComplexF64)
+        mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify)
+        omega = GT.interior(mesh)
+        V = GT.lagrange_space(omega,k)
+        measure = GT.measure(omega,2k)
+        a = k <= 2 ?
+            (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x))+
+                (0.5+3im)*u(x)*v(x),measure) :
+            (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x)),measure)
+        expected = GT.assemble_matrix(a,ComplexF64,V,V;assembly_method)
+        A,cache = GT.assemble_matrix(a,T,V,V;execution=GT.CUDAExecution(),assembly_method,reuse=Val(true))
+        @test A isa CuSparseCSC{T}
+        rtol = T === ComplexF32 ? 1e-5 : 2e-11
+        @test SparseMatrixCSC(A) ≈ expected rtol=rtol
+        @test GT.update_matrix!(A,cache;parameters=()) === A
+        @test SparseMatrixCSC(A) ≈ expected rtol=rtol
+    end
+end
+
+# Dual parameters give the matrix and its derivatives: d/dκ (κK + cM) = K, d/dc = M.
+# Order 1: with the mass term, the per-thread [dof,dof,point] table of order 2 hexahedra
+# (27^3 duals, 472 KiB) does not fit (see the complex test above).
+@testset "Generated CUDA matrix derivatives with dual numbers" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
+    gradient = ForwardDiff.gradient
+    K = GT.assemble_matrix((u,v)->GT.∫(x->dot(gradient(u,x),gradient(v,x)),measure),Float64,V,V)
+    M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+    D = ForwardDiff.Dual{Nothing,Float64,2}
+    κ,c = D(2.0,ForwardDiff.Partials((1.0,0.0))),D(0.5,ForwardDiff.Partials((0.0,1.0)))
+    a = (u,v)->GT.∫(x->κ*dot(gradient(u,x),gradient(v,x))+c*u(x)*v(x),measure)
+    A,cache = GT.assemble_matrix(a,D,V,V;parameters=(κ,c),execution=GT.CUDAExecution(),
+        assembly_method,reuse=Val(true))
+    B = SparseMatrixCSC(A)
+    @test ForwardDiff.value.(B) ≈ 2K+0.5M rtol=2e-11
+    @test ForwardDiff.partials.(B,1) ≈ K rtol=2e-11
+    @test ForwardDiff.partials.(B,2) ≈ M rtol=2e-11
+    GT.update_matrix!(A,cache;parameters=(D(3.0,ForwardDiff.Partials((1.0,0.0))),c))
+    B = SparseMatrixCSC(A)
+    @test ForwardDiff.value.(B) ≈ 3K+0.5M rtol=2e-11
+    @test ForwardDiff.partials.(B,1) ≈ K rtol=2e-11
+end
+
+# A user style for a supported type, as a user would write it (see atomic_tests.jl).
+struct SplitComplexAdd <: GT.AtomicAddStyle end
+Base.@propagate_inbounds function GT.atomic_add!(::SplitComplexAdd,a,i,v)
+    parts = reinterpret(real(eltype(a)),a)
+    GT.Atomix.@atomic :monotonic parts[2i-1] += real(v)
+    GT.Atomix.@atomic :monotonic parts[2i] += imag(v)
+    nothing
+end
+
+function custom_style_assembly(a,::Type{T},V,expected,rtol) where T
+    A,cache = GT.assemble_matrix(a,T,V,V;execution=GT.CUDAExecution(),assembly_method,reuse=Val(true))
+    @test SparseMatrixCSC(A) ≈ expected rtol=rtol
+    GT.update_matrix!(A,cache)
+    @test SparseMatrixCSC(A) ≈ expected rtol=rtol
+end
+
+# The generated kernel scatters with a style given to a supported type; the override is
+# global, so it is removed again. Order 1: the mass term's per-thread table of order 2
+# hexahedra does not fit on GPUs with less memory (315 KiB per thread for ComplexF32).
+@testset "Generated CUDA assembly with a custom atomic style" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
+    a = (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x))+
+        (0.5+3im)*u(x)*v(x),measure)
+    expected = GT.assemble_matrix(a,ComplexF64,V,V;assembly_method)
+    for (T,S,rtol) in ((ComplexF32,GT.CASAtomicAdd,1e-5),(ComplexF64,SplitComplexAdd,2e-11))
+        @eval GT.atomic_add_style(::Type{$T}) = $S()
+        try
+            Base.invokelatest(custom_style_assembly,a,T,V,expected,rtol)
+        finally
+            Base.delete_method(which(GT.atomic_add_style,(Type{T},)))
+        end
+    end
+end
+
+# An atomic_add! method for the element type (the general way): device code, the real and
+# imaginary parts as two Atomix additions. Removed again at the end.
+function direct_overload_assembly(a,V,expected)
+    A = GT.assemble_matrix(a,ComplexF64,V,V;execution=GT.CUDAExecution(),assembly_method)
+    @test SparseMatrixCSC(A) ≈ expected rtol=2e-11
+end
+
+# Without an atomic addition for the element type, the generated kernel does not compile.
+function failed_assembly(a,V)
+    try
+        GT.assemble_matrix(a,ComplexF32,V,V;execution=GT.CUDAExecution(),assembly_method)
+        nothing
+    catch e
+        e
+    end
+end
+
+@testset "Generated CUDA assembly with an atomic_add! method of the element type" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
+    a = (u,v)->GT.∫(x->(2-1im)*dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x))+
+        (0.5+3im)*u(x)*v(x),measure)
+    expected = GT.assemble_matrix(a,ComplexF64,V,V;assembly_method)
+    @eval Base.@propagate_inbounds function GT.atomic_add!(a::AbstractArray{ComplexF64},i,v)
+        parts = reinterpret(Float64,a)
+        GT.Atomix.@atomic :monotonic parts[2i-1] += real(v)
+        GT.Atomix.@atomic :monotonic parts[2i] += imag(v)
+        nothing
+    end
+    try
+        Base.invokelatest(direct_overload_assembly,a,V,expected)
+    finally
+        Base.delete_method(which(GT.atomic_add!,(AbstractArray{ComplexF64},Any,Any)))
+    end
+    @eval GT.atomic_add_style(::Type{ComplexF32}) = GT.NoAtomicAdd()
+    try
+        err = Base.invokelatest(failed_assembly,a,V)
+        @test err !== nothing
+        @test occursin("atomic_add!",sprint(showerror,err))
+    finally
+        Base.delete_method(which(GT.atomic_add_style,(Type{ComplexF32},)))
+    end
+end
+
+# Generated names are numbered per code generation, so a repeated assembly reuses the
+# compiled host code (GT.EVALUATED_EXPRS) and with it the compiled kernel.
+@testset "Repeated CUDA code generation reuses compiled code" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,1)
+    Vv = GT.lagrange_space(omega,1;tensor_size=Val((3,)))
+    measure = GT.measure(omega,2)
+    a_scalar = (u,v)->GT.∫(x->dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x)),measure)
+    a_vector = (u,v)->GT.∫(x->dot(ForwardDiff.jacobian(u,x),ForwardDiff.jacobian(v,x)),measure)
+    for (a,U) in ((a_scalar,V),(a_vector,Vv))
+        expected = GT.assemble_matrix(a,Float64,U,U;assembly_method)
+        A = GT.assemble_matrix(a,Float64,U,U;execution=GT.CUDAExecution(),assembly_method)
+        n = length(GT.EVALUATED_EXPRS)
+        B = GT.assemble_matrix(a,Float64,U,U;execution=GT.CUDAExecution(),assembly_method)
+        @test length(GT.EVALUATED_EXPRS) == n
+        @test SparseMatrixCSC(B) ≈ expected rtol=2e-11 atol=1e-12
+    end
+end
+
 @testset "Generated CUDA parameters, overlapping subsets and constrained DOFs" begin
     for k in (1,2),dirichlet in (false,true)
         mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)

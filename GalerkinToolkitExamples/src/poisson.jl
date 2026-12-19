@@ -324,12 +324,18 @@ function assemble_matrix_array_API!(A_alloc,Ad_alloc,V,dΩ)
     rid_point_w = map(GT.weights,GT.reference_quadratures(dΩ))
     face_node_gnode = GT.face_nodes(mesh,D)
     face_dof_gdof = GT.face_dofs(V)
-    nzindex_I = A_alloc.allocation.I
-    nzindex_J = A_alloc.allocation.J
-    nzindex_V = A_alloc.allocation.V
-    nzindex_Id = Ad_alloc.allocation.I
-    nzindex_Jd = Ad_alloc.allocation.J
-    nzindex_Vd = Ad_alloc.allocation.V
+    A_storage = GT.element_csc_matrix_storage(A_alloc.allocation)
+    A_cache = GT.element_csc_single_domain_cache(A_storage)
+    A_nzval = A_storage.nzval
+    A_positions = A_cache.positions
+    A_offset = Int(A_cache.block_offsets[1,1])
+    A_nrows = Int(A_cache.block_sizes[1,1,1])
+    Ad_storage = GT.element_csc_matrix_storage(Ad_alloc.allocation)
+    Ad_cache = GT.element_csc_single_domain_cache(Ad_storage)
+    Ad_nzval = Ad_storage.nzval
+    Ad_positions = Ad_cache.positions
+    Ad_offset = Int(Ad_cache.block_offsets[1,1])
+    Ad_nrows = Int(Ad_cache.block_sizes[1,1,1])
 
     #Temporaries
     ndofs_max = GT.max_num_reference_dofs(V)
@@ -343,8 +349,6 @@ function assemble_matrix_array_API!(A_alloc,Ad_alloc,V,dΩ)
     end
 
     #Numerical integration loop
-    nzindex = 0
-    nzindex_d = 0
     for face in 1:nfaces
 
         #Quantities at this face
@@ -387,24 +391,25 @@ function assemble_matrix_array_API!(A_alloc,Ad_alloc,V,dΩ)
 
         #Add face contribution to the
         #global allocations
-        for j in 1:ndofs
-            gdof_j = dof_gdof[j]
-            for i in 1:ndofs
-                gdof_i = dof_gdof[i]
-                if gdof_i < 0
-                    continue
+        if A_offset != -1
+            for j in 1:ndofs
+                col_offset = A_offset + A_nrows*(j-1)
+                for i in 1:ndofs
+                    p = A_positions[col_offset+i,face]
+                    if p != 0
+                        A_nzval[p] += local_A[i,j]
+                    end
                 end
-                Aij = local_A[i,j]
-                if gdof_j > 0
-                    nzindex += 1
-                    nzindex_I[nzindex] = gdof_i
-                    nzindex_J[nzindex] = gdof_j
-                    nzindex_V[nzindex] = Aij
-                else
-                    nzindex_d += 1
-                    nzindex_Id[nzindex_d] = gdof_i
-                    nzindex_Jd[nzindex_d] = -gdof_j
-                    nzindex_Vd[nzindex_d] = Aij
+            end
+        end
+        if Ad_offset != -1
+            for j in 1:ndofs
+                col_offset = Ad_offset + Ad_nrows*(j-1)
+                for i in 1:ndofs
+                    p = Ad_positions[col_offset+i,face]
+                    if p != 0
+                        Ad_nzval[p] += local_A[i,j]
+                    end
                 end
             end
         end

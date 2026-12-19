@@ -1,3 +1,8 @@
+# GT.atomic_add! for fieldwise and compare-and-swap styles addresses the fields of an
+# entry through its device pointer (pointer arithmetic on Core.LLVMPtr comes from LLVM.jl).
+@inline GT.atomic_field_pointer(p::Core.LLVMPtr{T,A},::Type{F},offset) where {T,A,F} =
+    reinterpret(Core.LLVMPtr{F,A},reinterpret(Core.LLVMPtr{UInt8,A},p)+offset)
+
 # The prepared position table is read-only during device assembly.
 @inline function GT.element_csc_position(positions::CUDA.CuDeviceArray{Ti,2},entry,face) where Ti<:Integer
     @inbounds CUDA.Const(positions)[entry,face]
@@ -76,8 +81,8 @@ end
         slot = lookup[offset + I(entry)*stride + one(I)]
         v = vals[Int(value+one(value))]
         # Zero values (e.g. structural zeros of tensor-valued fields) need no atomic.
-        if slot != 0 && !iszero(v)
-            GT.Atomix.@atomic :monotonic nzval[slot] += v
+        if slot != 0 && !GT.skip_atomic_add(v)
+            GT.atomic_add!(nzval,slot,v)
         end
     end
     nothing
@@ -86,9 +91,11 @@ end
 # Loops over the compile-time block shape: a dimension up to MAX_UNROLL_SIZE is unrolled,
 # a larger one is a loop with constant bounds. The generated bodies are plain Julia
 # expressions (no GT pass reads them), so they are built without the GT.ast_* wrappers.
+# The row and column loops have distinct index names (a row loop repeated for each
+# unrolled column reuses its name, sequentially).
 function scatter_loop(body,name,n,::Type{T}) where T
     n <= GT.MAX_UNROLL_SIZE && return Expr(:block,(body(T(i)) for i in 0:n-1)...)
-    i = gensym(name)
+    i = Symbol(name,"_index")
     quote
         $i = $(zero(T))
         while $i < $(T(n))
@@ -133,8 +140,8 @@ end
         while row < rows
             slot = lookup[lookup_col + I(row)*stride + one(I)]
             v = vals[Int(tile_col + row + one(J))]
-            if slot != 0 && !iszero(v) # zero values need no atomic, see cuda_scatter_dof!
-                GT.Atomix.@atomic :monotonic nzval[slot] += v
+            if slot != 0 && !GT.skip_atomic_add(v) # zero values need no atomic, see cuda_scatter_dof!
+                GT.atomic_add!(nzval,slot,v)
             end
             row += one(J)
         end

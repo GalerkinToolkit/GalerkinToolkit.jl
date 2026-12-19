@@ -599,4 +599,39 @@ end
     @test update_bytes(GT.update_vector!,b,vector_cache) == 0
 end
 
+# Generated names are numbered per code generation (no gensym), so the same generation gives
+# the same expression and GT.evaluate reuses the compiled code.
+@testset "Code generation names" begin
+    names = GT.with_codegen_names() do
+        a = GT.codegen_name(:worker)
+        inner = GT.with_codegen_names(() -> GT.codegen_name(:worker))
+        (a,inner,GT.codegen_name(:workspace))
+    end
+    @test names == (:worker__1,:worker__1,:workspace__2)
+    @test GT.with_codegen_names(() -> GT.codegen_name(:worker)) === :worker__1
+    # Outside a code generation: unique, marked by "__u".
+    a,b = GT.codegen_name(:worker),GT.codegen_name(:worker)
+    @test a !== b && startswith(string(a),"worker__u")
+
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,4)
+    V = GT.lagrange_space(Ω,2)
+    Vv = GT.lagrange_space(Ω,2;tensor_size=Val((3,)))
+    a_scalar = (u,v)->GT.∫(x->dot(ForwardDiff.gradient(u,x),ForwardDiff.gradient(v,x)),dΩ)
+    a_vector = (u,v)->GT.∫(x->dot(ForwardDiff.jacobian(u,x),ForwardDiff.jacobian(v,x)),dΩ)
+    l = v->GT.∫(x->v(x),dΩ)
+    for execution in (GT.SerialExecution(),GT.CPUThreadedExecution(workers=2))
+        builds = (()->GT.assemble_matrix(a_scalar,Float64,V,V;execution),
+            ()->GT.assemble_matrix(a_vector,Float64,Vv,Vv;execution),
+            ()->GT.assemble_vector(l,Float64,V;execution))
+        for build in builds
+            build()
+            n = length(GT.EVALUATED_EXPRS)
+            build()
+            @test length(GT.EVALUATED_EXPRS) == n
+        end
+    end
+end
+
 end

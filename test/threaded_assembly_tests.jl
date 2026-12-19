@@ -460,4 +460,140 @@ end
     generated_assembly_tests()
 end
 
+@testset "Threaded generated complex matrix assembly" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=true)
+    omega = GT.interior(mesh)
+    gradient = ForwardDiff.gradient
+    for k in (1,2)
+        V = GT.lagrange_space(omega,k)
+        measure = GT.measure(omega,2k)
+        a = (u,v)->GT.∫(x->(2-1im)*(gradient(u,x)⋅gradient(v,x))+(0.5+3im)*u(x)*v(x),measure)
+        for T in (ComplexF32,ComplexF64)
+            expected = GT.assemble_matrix(a,T,V,V;assembly_method=matrix_method)
+            @test eltype(expected) === T
+            @test !iszero(imag.(expected))
+            for (workers,distribution) in ((1,:contiguous),(2,:contiguous),(4,:cyclic))
+                A,cache = GT.assemble_matrix(a,T,V,V;assembly_method=matrix_method,
+                    execution=GT.CPUThreadedExecution(;workers,distribution,fastmath=false),reuse=Val(true))
+                @test eltype(A) === T
+                @test A ≈ expected
+                @test GT.update_matrix!(A,cache) === A
+                @test A ≈ expected
+            end
+        end
+    end
+end
+
+# Dual parameters give the matrix and its derivatives with respect to the parameters:
+# d/dκ (κK + cM) = K and d/dc = M. Dual entries are added fieldwise.
+@testset "Threaded generated matrix derivatives with dual numbers" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,2)
+    measure = GT.measure(omega,4)
+    gradient = ForwardDiff.gradient
+    K = GT.assemble_matrix((u,v)->GT.∫(x->gradient(u,x)⋅gradient(v,x),measure),Float64,V,V)
+    M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+    D = ForwardDiff.Dual{Nothing,Float64,2}
+    a = (u,v,κ,c)->GT.∫(x->κ*(gradient(u,x)⋅gradient(v,x))+c*u(x)*v(x),measure)
+    for workers in (1,4)
+        κ,c = D(2.0,ForwardDiff.Partials((1.0,0.0))),D(0.5,ForwardDiff.Partials((0.0,1.0)))
+        A,cache = GT.assemble_matrix((u,v)->a(u,v,κ,c),D,V,V;parameters=(κ,c),
+            assembly_method=matrix_method,execution=GT.CPUThreadedExecution(;workers),reuse=Val(true))
+        @test eltype(A) === D
+        @test ForwardDiff.value.(A) ≈ 2K+0.5M
+        @test ForwardDiff.partials.(A,1) ≈ K
+        @test ForwardDiff.partials.(A,2) ≈ M
+        GT.update_matrix!(A,cache;parameters=(D(3.0,ForwardDiff.Partials((1.0,0.0))),c))
+        @test ForwardDiff.value.(A) ≈ 3K+0.5M
+        @test ForwardDiff.partials.(A,1) ≈ K
+    end
+end
+
+# A user style for a supported type, as a user would write it (see atomic_assembly_tests.jl).
+struct SplitComplexAdd <: GT.AtomicAddStyle end
+Base.@propagate_inbounds function GT.atomic_add!(::SplitComplexAdd,a,i,v)
+    parts = reinterpret(real(eltype(a)),a)
+    GT.Atomix.@atomic :monotonic parts[2i-1] += real(v)
+    GT.Atomix.@atomic :monotonic parts[2i] += imag(v)
+    nothing
+end
+
+function custom_style_assembly(a,::Type{T},V,expected) where T
+    A,cache = GT.assemble_matrix(a,T,V,V;assembly_method=matrix_method,
+        execution=GT.CPUThreadedExecution(workers=4,fastmath=false),reuse=Val(true))
+    @test A ≈ expected
+    @test GT.update_matrix!(A,cache) ≈ expected
+end
+
+# The generated threaded scatter uses a style given to a supported type (compare-and-swap for
+# ComplexF32, which fits in 8 bytes; the user's split additions for ComplexF64). The override is
+# global, so it is removed again.
+@testset "Threaded generated assembly with a custom atomic style" begin
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=true)
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,2)
+    measure = GT.measure(omega,4)
+    gradient = ForwardDiff.gradient
+    a = (u,v)->GT.∫(x->(2-1im)*(gradient(u,x)⋅gradient(v,x))+(0.5+3im)*u(x)*v(x),measure)
+    for (T,S) in ((ComplexF32,GT.CASAtomicAdd),(ComplexF64,SplitComplexAdd))
+        expected = GT.assemble_matrix(a,T,V,V;assembly_method=matrix_method)
+        @eval GT.atomic_add_style(::Type{$T}) = $S()
+        try
+            @test Base.invokelatest(GT.atomic_add_style,T) isa S
+            Base.invokelatest(custom_style_assembly,a,T,V,expected)
+        finally
+            Base.delete_method(which(GT.atomic_add_style,(Type{T},)))
+        end
+        @test Base.invokelatest(GT.atomic_add_style,T) isa GT.FieldwiseAtomicAdd
+    end
+end
+
+# The exception of a failed worker, unwrapped.
+function root_exception(e)
+    while e isa CompositeException || e isa TaskFailedException
+        e = e isa CompositeException ? first(e.exceptions) : e.task.exception
+    end
+    e
+end
+
+const BIG_LOCK = ReentrantLock()
+
+function locked_big_assembly(a,l,V,expected_A,expected_b)
+    A,cache = GT.assemble_matrix(a,BigFloat,V,V;assembly_method=matrix_method,
+        execution=GT.CPUThreadedExecution(workers=4),reuse=Val(true))
+    @test eltype(A) === BigFloat
+    @test A ≈ expected_A
+    @test GT.update_matrix!(A,cache) ≈ expected_A
+    b = GT.assemble_vector(l,BigFloat,V;execution=GT.CPUThreadedExecution(workers=4))
+    @test b ≈ expected_b
+end
+
+# Without an atomic addition for the element type, threaded assembly fails at the first one;
+# an atomic_add! method for the type (here a lock, for BigFloat) makes it work.
+@testset "Threaded assembly with an atomic_add! method of the element type" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,3))
+    omega = GT.interior(mesh)
+    V = GT.lagrange_space(omega,2)
+    measure = GT.measure(omega,4)
+    a = (u,v)->GT.∫(x->u(x)*v(x),measure)
+    l = v->GT.∫(x->v(x),measure)
+    for assemble in (()->GT.assemble_matrix(a,BigFloat,V,V;execution=GT.CPUThreadedExecution(workers=2)),
+            ()->GT.assemble_vector(l,BigFloat,V;execution=GT.CPUThreadedExecution(workers=2)))
+        err = try assemble(); nothing catch e; root_exception(e) end
+        @test err isa ArgumentError && occursin("GT.atomic_add!(a::AbstractArray{BigFloat}, i, v)",err.msg)
+    end
+    expected_A = GT.assemble_matrix(a,BigFloat,V,V;assembly_method=matrix_method)
+    expected_b = GT.assemble_vector(l,BigFloat,V)
+    @eval function GT.atomic_add!(a::AbstractArray{BigFloat},i,v)
+        @lock BIG_LOCK a[i] += v
+        nothing
+    end
+    try
+        Base.invokelatest(locked_big_assembly,a,l,V,expected_A,expected_b)
+    finally
+        Base.delete_method(which(GT.atomic_add!,(AbstractArray{BigFloat},Any,Any)))
+    end
+end
+
 end # module

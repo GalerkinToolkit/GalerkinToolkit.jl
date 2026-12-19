@@ -2561,7 +2561,7 @@ function ast_element_range_assembly(ast,element)
     parameter_args,parameter_body = ast_children(parameters)
     kernel = wrapper_lambda(parameter_body)
     allocation_arg,body = ast_children(kernel)
-    worker = ast_leaf(gensym(:worker))
+    worker = ast_leaf(codegen_name(:worker))
     range_callee = ast_leaf(:(GT.assembly_element_range))
     atomic_calls = map(((:(GT.contribute!),:(GT.contribute_atomic!)),
         (:(GT.contribute_element!),:(GT.contribute_element_atomic!)),
@@ -2965,8 +2965,8 @@ function ast_assembly_workspaces(captured,parameters,kernel,setup,refresh,execut
     end
     shared_setup = split_initialization(setup)
     shared_refresh = split_initialization(refresh)
-    workspace = gensym(:workspace)
-    previous = gensym(:previous_workspace)
+    workspace = codegen_name(:workspace)
+    previous = codegen_name(:previous_workspace)
     factory_body = Any[]
     kernel_setup = Any[]
     buffers = Symbol[]
@@ -2988,7 +2988,7 @@ function ast_assembly_workspaces(captured,parameters,kernel,setup,refresh,execut
         ast_is_definition(statement) && get(scopes,ast_leaf_value(ast_lhs(statement)),2) == 0
     end
     if fixed_factory
-        factory_name = ast_leaf(gensym(:workspace_factory))
+        factory_name = ast_leaf(codegen_name(:workspace_factory))
         push!(shared_setup,ast_definition(factory_name,factory))
         factory = factory_name
     end

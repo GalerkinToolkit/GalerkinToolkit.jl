@@ -61,7 +61,7 @@ SciMLBase = "2"
 SparseArrays = "1"
 StaticArrays = "1"
 WriteVTK = "1.21"
-julia = "1.10"
+julia = "1.13"
 
 [extras]
 DifferentialEquations = "0c46a032-eb83-5123-abaf-570d42b7fbaa"
