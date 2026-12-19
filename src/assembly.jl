@@ -324,6 +324,17 @@ function counter(s::MonolithicAssembly,::Type{T},dofs_i,dofs_j;
     GT.counter(s.method,T,dofs_i,dofs_j;kwargs...)
 end
 
+# A rectangular matrix between a multi-field and a single-field space (e.g. trial V×Q, test V):
+# the single-field side is one block, so both sides have field offsets.
+as_block_range(dofs::BRange) = dofs
+as_block_range(dofs) = BRange([dofs])
+
+counter(s::MonolithicAssembly,::Type{T},dofs_i::BRange,dofs_j;kwargs...) where T =
+    counter(s,T,dofs_i,as_block_range(dofs_j);kwargs...)
+
+counter(s::MonolithicAssembly,::Type{T},dofs_i,dofs_j::BRange;kwargs...) where T =
+    counter(s,T,as_block_range(dofs_i),dofs_j;kwargs...)
+
 function counter(s::MonolithicAssembly,::Type{T},dofs_i::BRange,dofs_j::BRange;
     block_mask=fill(true,blocklength(dofs_i),blocklength(dofs_j)),
     kwargs...) where T
@@ -606,30 +617,43 @@ function counter(s::CSCAssembly,::Type{T},dofs_i,dofs_j;
     @assert matrix_type <: SparseMatrixCSC
     ni = length(dofs_i)
     nj = length(dofs_j)
-    colnnz = zeros(index_type,nj)
+    colnnz = zeros(Int,nj)
     CSCCounter(matrix_type,index_type,ni,nj,colnnz,s.use_cache)
 end
 
+# The symbolic phase counts every contribution, repeated entries included (in Int: their
+# number can exceed the index type, e.g. Int32, when the number of stored entries fits);
+# the pointers are converted to the index type once the repeated entries are removed
+# (csc_index_pointers).
 struct CSCCounter{A,B,C} <: AbstractType
     matrix_type::Type{A}
     index_type::Type{B}
     nrows::Int
     ncols::Int
-    colnnz::Vector{B}
+    colnnz::Vector{Int}
     use_cache::Val{C}
 end
 
 # in step 1, we allocate the contribution cache and precompute the colptr & rowval
 # in step 2, we precompute the positions of all contributions
+# colptr and colnnz count repeated entries until compact_csc_structure! (Int, see CSCCounter).
 struct CachedCSCCounterStep1{A,B} <: AbstractType
     matrix_type::Type{A}
     index_type::Type{B}
     nrows::Int
     ncols::Int
-    colptr::Vector{B}
-    colnnz::Vector{B}
+    colptr::Vector{Int}
+    colnnz::Vector{Int}
     rowval::Vector{B}
     cache_count::Base.RefValue{Int}
+end
+
+# The CSC column pointers in the index type Ti, which must address all the entries.
+function csc_index_pointers(::Type{Ti},colptr;entries="stored entries") where Ti
+    n = Int(last(colptr))-1
+    n < typemax(Ti) || throw(OverflowError(
+        "The sparse matrix has $n $entries, more than index_type=$Ti can address; use index_type=Int64."))
+    convert(Vector{Ti},colptr)
 end
 
 struct CachedCSCCounterStep2{Tv,Ti} <: AbstractType
@@ -677,20 +701,24 @@ function allocate(counter::CSCCounter)
     nrows = counter.nrows
     ncols = counter.ncols
     colnnz = counter.colnnz
-    colptr = Vector{Ti}(undef,ncols+1)
+    colptr = Vector{Int}(undef,ncols+1)
     @inbounds for i in 1:ncols
         colptr[i+1] = colnnz[i]
     end
     length_to_ptrs!(colptr)
-    ndata = colptr[end] - one(Ti)
+    ndata = colptr[end] - 1
     rowval = Vector{Ti}(undef,ndata)
     reset!(counter)
 
     if val_parameter(counter.use_cache)
         CachedCSCCounterStep1(counter.matrix_type,counter.index_type,nrows,ncols,colptr,colnnz,rowval,Ref(0))
     else
+        # Without the cache, the matrix keeps room for the repeated entries until compress:
+        # its pointers count them in the index type.
         nzval = zeros(T,ndata)
-        CSCAllocation(nrows,ncols,colptr,colnnz,rowval,nzval) # cache_i, cache_j, Ref(0), Ref(0))
+        entries = "entries before summing repeated contributions (csc_assembly(Val(false)) keeps them " *
+            "until compress, the default csc_assembly() does not)"
+        CSCAllocation(nrows,ncols,csc_index_pointers(Ti,colptr;entries),convert(Vector{Ti},colnnz),rowval,nzval)
     end 
 end
 
@@ -764,15 +792,16 @@ function compact_csc_structure!(counter::CachedCSCCounterStep1)
     length_to_ptrs!(colptr)
     nnz = colptr[end]-1
     resize!(rowval,nnz)
-    counter
+    # The column pointers of the compacted structure, in the index type.
+    csc_index_pointers(counter.index_type,colptr)
 end
 
 function allocate(counter::CachedCSCCounterStep1)
-    compact_csc_structure!(counter)
+    colptr = compact_csc_structure!(counter)
     Ti = counter.index_type
     T = eltype(counter.matrix_type)
     nrows,ncols = counter.nrows,counter.ncols
-    colptr,rowval = counter.colptr,counter.rowval
+    rowval = counter.rowval
     nnz = length(rowval)
     nzval = zeros(T,nnz)
     cache_p = Vector{Ti}(undef, counter.cache_count[])
@@ -1099,7 +1128,9 @@ function prepare_matrix_allocation(::ElementCSCAssembly,malloc,space_i,space_j,d
         columns = map(space->element_csc_dof_arrays(space,domain),fields(space_j))
         entries_per_element = prepare_element_csc_domain_blocks!(malloc,cache,space_i,space_j,domain,rows,columns)
         nentities = num_faces(domain)
-        checked_element_csc_position_count(eltype(cache.positions),0,(entries_per_element,nentities))
+        # The table holds matrix positions (at most nnz, which fits the index type) and is
+        # indexed with Int: its length may exceed the index type. The entries of one element
+        # (block offsets, in the index type) were checked by prepare_element_csc_domain_blocks!.
         prepared = ElementCSCDomainCache(zeros(eltype(cache.positions),entries_per_element,nentities),
             cache.block_offsets,cache.block_sizes)
         precompute_element_csc_positions!(malloc,prepared,domain,rows,columns)
@@ -1110,13 +1141,13 @@ function prepare_matrix_allocation(::ElementCSCAssembly,malloc,space_i,space_j,d
 end
 
 function element_csc_matrix_allocation(csc::CachedCSCCounterStep1,ni,nj,entity_counts::Tuple)
-    compact_csc_structure!(csc)
+    colptr = compact_csc_structure!(csc)
     T = eltype(csc.matrix_type)
     Ti = eltype(csc.rowval)
     caches = map(entity_counts) do nentities
         ElementCSCDomainCache(zeros(Ti,0,nentities),fill(-one(Ti),ni,nj),zeros(Ti,4,ni,nj))
     end
-    ElementCSCMatrixAllocation(csc.nrows,csc.ncols,csc.colptr,csc.rowval,
+    ElementCSCMatrixAllocation(csc.nrows,csc.ncols,colptr,csc.rowval,
         zeros(T,length(csc.rowval)),caches)
 end
 
@@ -1183,6 +1214,8 @@ function element_csc_has_selected_dofs(data,face,free_or_dirichlet)
     false
 end
 
+# The local entries of one element after adding a block of `shape` to `npositions`: the
+# zero-based block offsets are stored in the index type Ti.
 function checked_element_csc_position_count(::Type{Ti},npositions,shape) where Ti
     nblock = 1
     for dimension in shape
@@ -1190,7 +1223,7 @@ function checked_element_csc_position_count(::Type{Ti},npositions,shape) where T
     end
     total = Base.Checked.checked_add(npositions,nblock)
     total <= typemax(Ti) || throw(OverflowError(
-        "Element CSC position count $total does not fit index_type=$Ti; use index_type=Int64."))
+        "Element CSC local entries per element ($total) do not fit index_type=$Ti; use index_type=Int64."))
     total
 end
 

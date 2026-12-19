@@ -54,6 +54,51 @@ end
     end
 end
 
+# Rectangular matrices between the mixed space and the velocity space: the momentum rows
+# [A Bᵀ] (trial V×Q, test V) and the columns of u (trial V, test V×Q) are blocks of the
+# square mixed matrix.
+@testset "Stokes: rectangular blocks with a single-field space" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,3))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,4)
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)))
+    Q = GT.lagrange_space(Ω,1)
+    X = V × Q
+    ∇ = ForwardDiff.jacobian
+    div(w,x) = tr(∇(w,x))
+    a_full = ((u,p),(v,q)) -> GT.∫(x->∇(v,x)⋅∇(u,x)-div(v,x)*p(x)+q(x)*div(u,x),dΩ)
+    a_rows = ((u,p),v) -> GT.∫(x->∇(v,x)⋅∇(u,x)-div(v,x)*p(x),dΩ)
+    a_cols = (u,(v,q)) -> GT.∫(x->∇(v,x)⋅∇(u,x)+q(x)*div(u,x),dΩ)
+    full = GT.assemble_matrix(a_full,Float64,X,X)
+    nV = GT.num_free_dofs(V)
+    for method in (GT.element_csc_assembly(),GT.csc_assembly(),GT.coo_assembly())
+        assembly_method = (;matrix=GT.monolithic_assembly(method))
+        rows = GT.assemble_matrix(a_rows,Float64,X,V;assembly_method)
+        @test size(rows) == (nV,size(full,2))
+        @test rows ≈ full[1:nV,:] rtol=1e-13
+        cols = GT.assemble_matrix(a_cols,Float64,V,X;assembly_method)
+        @test size(cols) == (size(full,1),nV)
+        @test cols ≈ full[:,1:nV] rtol=1e-13
+    end
+    rows = GT.assemble_matrix(a_rows,Float64,X,V;execution=GT.CPUThreadedExecution(workers=2))
+    @test rows ≈ full[1:nV,:] rtol=1e-13
+end
+
+@testset "Stokes: update of the free and Dirichlet columns" begin
+    (;a,l,X) = stokes_problem(2,false,2;pressure_space_type=:default,pressure_pin=:corner)
+    expected = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,Float64,X,X)
+    A,Ad,b,cache = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,Float64,X,X;reuse=Val(true))
+    for array in (A,Ad)
+        fill!(nonzeros(array),NaN)
+    end
+    fill!(b,NaN)
+    # The same outputs as the assembly, in the same order; parameters default to ().
+    updated = GT.update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache)
+    @test updated === (A,Ad,b)
+    @test all(map(≈,updated,expected))
+    @test GT.update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache.matrix_cache) === (A,Ad)
+end
+
 @testset "Stokes: threaded assembly and update" begin
     for (D,simplexify,k) in ((3,false,2),(3,false,3),(3,true,3))
         (;a,X) = stokes_problem(D,simplexify,k)

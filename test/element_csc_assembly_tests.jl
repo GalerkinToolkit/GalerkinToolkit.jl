@@ -180,7 +180,9 @@ end
         @test storage.colptr == Ti[1,3,5]
         @test storage.rowval == Ti[1,3,2,3]
         @test all(iszero,storage.nzval)
-        @test storage.colptr === step1.colptr && storage.rowval === step1.rowval
+        # The column pointers are converted to the index type after compaction (the symbolic
+        # phase counts repeated entries in Int); the row indices are shared.
+        @test storage.rowval === step1.rowval
         @test isempty(only(storage.domain_caches).positions)
         @test plain_allocation_data(allocation)
         if monolithic
@@ -199,6 +201,35 @@ end
     @test GT.checked_element_csc_position_count(Int64,limit,shape) == limit+16
     @test_throws OverflowError GT.checked_element_csc_position_count(Int64,typemax(Int)-8,shape)
     @test_throws OverflowError GT.checked_element_csc_position_count(Int64,0,(typemax(Int),2,1,1))
+end
+
+# The index type must hold the stored entries (nnz), not the element contributions (with
+# repeated entries) or the length of the position table. Int16 stands in for Int32: a 50x50
+# Q1 mesh has 40000 contributions (> typemax(Int16)) and 22801 stored entries.
+@testset "Element CSC with more contributions than the index type" begin
+    gradient = ForwardDiff.gradient
+    for n in (50,70)
+        mesh = GT.cartesian_mesh((0,1,0,1),(n,n))
+        omega = GT.interior(mesh)
+        V = GT.lagrange_space(omega,1)
+        measure = GT.measure(omega,2)
+        a = (u,v)->GT.∫(x->dot(gradient(u,x),gradient(v,x)),measure)
+        expected = GT.assemble_matrix(a,Float64,V,V)
+        @test 16n^2 > typemax(Int16)
+        for method in (GT.element_csc_assembly(),GT.csc_assembly(),GT.csc_assembly(Val(false)))
+            assemble() = GT.assemble_matrix(a,Float64,V,V;assembly_method=(;matrix=GT.monolithic_assembly(method)),
+                assembly_options=(;matrix=(;index_type=Int16)))
+            if nnz(expected) < typemax(Int16) && method != GT.csc_assembly(Val(false))
+                A = assemble()
+                @test A isa SparseMatrixCSC{Float64,Int16}
+                @test A == expected
+            else
+                # Too many stored entries, or the uncached method, which keeps the repeated
+                # entries until compress.
+                @test_throws OverflowError assemble()
+            end
+        end
+    end
 end
 
 @testset "Sequential element-indexed CSC" begin

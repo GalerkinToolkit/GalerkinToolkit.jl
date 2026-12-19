@@ -2892,8 +2892,14 @@ function ast_optimize_4(expr, non_unroll_loop_vars, options = nothing)
 
     expr10, var_count = ast_array_cse(expr9, var_count;tabulated_buffers)
     
-    expr10 |> GT.ast_topological_sort |> GT.ast_remove_dead_code
-    
+    expr11 = expr10 |> GT.ast_topological_sort |> GT.ast_remove_dead_code
+
+    # Array CSE adds arrays and rewrites expressions, after which further arrays can be filled
+    # with the same values: alias them too (e.g. 18 -> 12 arrays in the Q2 SIPG DG kernels).
+    if options === nothing || options.array_aliasing == true
+        expr11 = expr11 |> ast_array_aliasing |> ast_remove_dead_code |> GT.ast_topological_sort
+    end
+    expr11
 end
 
 function ast_optimize_with_options(expr, non_unroll_loop_vars, options)

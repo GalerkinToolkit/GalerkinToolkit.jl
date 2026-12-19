@@ -259,9 +259,16 @@ GT.face_own_dof_permutations(fe,0)
 GT.face_own_dof_permutations(fe,1)
 GT.face_own_dof_permutations(fe,2)
 
-for major in (:component,:node)
+# Tensor-valued DOFs are component-major (the components of a node are consecutive); the
+# node-major numbering was never consistent with the shape functions and is rejected.
+@test_throws ArgumentError GT.lagrange_space(GT.unit_n_cube(Val(D)),order;tensor_size=Val((2,)),major=Val(:node))
+@test_throws ArgumentError GT.lagrange_space(GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2))),order;
+    tensor_size=Val((2,)),major=Val(:node))
+
+for major in (:component,)
 
     fe = GT.lagrange_space(GT.unit_n_cube(Val(D)),order;tensor_size=Val((2,)),major=Val(major))
+    @test GT.node_dofs(fe)[2] == [3,4]
 
     GT.face_nodes(fe,0)
     GT.face_nodes(fe,1)

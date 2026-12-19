@@ -771,7 +771,7 @@ function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space
     end
 end
 
-function update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache;parameters)
+function update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache;parameters=())
     (Acache,Adcache) = cache
     update_matrix!(A,Acache;parameters)
     update_matrix!(Ad,Adcache;parameters)
@@ -819,11 +819,12 @@ function assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,::Type{T
     end
 end
 
-function update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache;parameters)
+# Returns what assemble_matrix_and_vector_with_free_and_dirichlet_columns assembles.
+function update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache;parameters=())
     (;matrix_cache,vector_cache) = cache
     update_matrix_with_free_and_dirichlet_columns!(A,Ad,matrix_cache;parameters)
     update_vector!(b,vector_cache;parameters)
-    A,b
+    A,Ad,b
 end
 
 # Linear problems
