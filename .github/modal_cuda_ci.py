@@ -55,20 +55,35 @@ image = (
         f"mkdir -p {WORKSPACE_DIR}/src {WORKSPACE_DIR}/ext /opt/cuda_env",
         f"echo 'module GalerkinToolkit end' > {WORKSPACE_DIR}/src/GalerkinToolkit.jl",
         f"echo 'module GalerkinToolkitCUDAExt end' > {WORKSPACE_DIR}/ext/GalerkinToolkitCUDAExt.jl",
+        # Pin CUDA_Runtime_jll and CUDA_Compiler_jll BEFORE any package precompilation
+        # so CUDA_Runtime_jll is never precompiled in driverless (cuda=none) mode.
+        (
+            "julia -e '"
+            "using TOML; "
+            f'p = "{WORKSPACE_DIR}/test/cuda/Project.toml"; '
+            "d = TOML.parsefile(p); "
+            'e = get!(d, "extras", Dict{String,Any}()); '
+            'e["CUDA_Compiler_jll"] = "d1e2174e-dfdc-576e-b43e-73b79eb1aca8"; '
+            'e["CUDA_Runtime_jll"] = "76a88914-d11a-5bdc-97e0-2f5a05c973a2"; '
+            'open(io -> TOML.print(io, d), p, "w"); '
+            f'v = "{CUDA_RUNTIME_VERSION}"; '
+            'prefs = Dict("CUDA_Compiler_jll" => Dict("__clear__" => ["local"], "version" => v), '
+            '"CUDA_Runtime_jll" => Dict("__clear__" => ["local"], "version" => v)); '
+            f'open(io -> TOML.print(io, prefs), "{WORKSPACE_DIR}/test/cuda/LocalPreferences.toml", "w")'
+            "'"
+        ),
         (
             f"julia --project={WORKSPACE_DIR}/test/cuda -e '"
             f'using Pkg; Pkg.develop(path="{WORKSPACE_DIR}"); '
             "Pkg.instantiate(; allow_autoprecomp=false); "
-            f'using CUDA; CUDA.set_runtime_version!(v"{CUDA_RUNTIME_VERSION}")'
-            "'"
-        ),
-        (
-            f"julia --project={WORKSPACE_DIR}/test/cuda -e '"
-            "using Pkg; Pkg.precompile(); using CUDA; "
+            "Pkg.precompile(); using CUDA; "
+            "jll = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore.CUDA_Runtime_jll : CUDA.CUDA_Runtime_jll; "
+            f'@assert jll.host_platform["cuda"] == "{CUDA_RUNTIME_VERSION}" && isfile(jll.libcudart); '
             "try; CUDA.precompile_runtime(); catch err; "
             '@warn "Skipping CUDA.precompile_runtime() during CPU image build" exception=err; end'
             "'"
         ),
+        f"cp {WORKSPACE_DIR}/test/cuda/Project.toml /opt/cuda_env/Project.toml",
         f"cp {WORKSPACE_DIR}/test/cuda/Manifest.toml /opt/cuda_env/Manifest.toml",
         f"cp {WORKSPACE_DIR}/test/cuda/LocalPreferences.toml /opt/cuda_env/LocalPreferences.toml",
         f"rm -rf {WORKSPACE_DIR}",
@@ -115,8 +130,9 @@ def run_cuda_tests():
         shutil.rmtree(WORKSPACE_DIR)
     shutil.copytree(READONLY_REPO_DIR, WORKSPACE_DIR)
 
-    # Restore the image-built Manifest.toml and CUDA LocalPreferences.toml so
-    # precompiled third-party dependencies hit the depot cache offline.
+    # Restore the image-built Project.toml (with CUDA JLL [extras]), Manifest.toml,
+    # and LocalPreferences.toml so precompiled third-party dependencies hit the cache offline.
+    shutil.copy("/opt/cuda_env/Project.toml", WORKSPACE_DIR / "test/cuda/Project.toml")
     shutil.copy("/opt/cuda_env/Manifest.toml", WORKSPACE_DIR / "test/cuda/Manifest.toml")
     shutil.copy(
         "/opt/cuda_env/LocalPreferences.toml",
