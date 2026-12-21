@@ -1912,7 +1912,7 @@ end
 empty_assembly_kernel(args...) = nothing
 empty_assembly_prepare(execution) = (parameters...) -> empty_assembly_kernel
 empty_assembly_prepare(::CPUThreadedExecution) =
-    (parameters...) -> PreparedElementAssembly(empty_assembly_kernel,previous -> ())
+    (parameters...) -> PreparedElementAssembly(empty_assembly_kernel,() -> ())
 
 function write_assemble_matrix(contribution::DomainContribution,space_trial::AbstractSpace,space_test::AbstractSpace;
         optimize_options=nothing,allocation=nothing,workspace_backend=nothing)
@@ -2462,8 +2462,14 @@ function alloc_zeros(symbol, args...)
     end
 end
 
-@inline function reuse_assembly_buffer(buffer,::typeof(alloc_zeros),name,::Type{T},dims::Integer...) where T
-    eltype(buffer) === T && size(buffer) == dims ? buffer : alloc_zeros(name,T,dims...)
+# Storage of an element-independent table that is refilled at every parameter update
+# (see ast_initialization_code_motion). It is allocated at the first refresh, since the
+# element type can depend on the parameter types, which must not change afterwards.
+table_storage() = Base.RefValue{Any}(nothing)
+
+function stored_table(storage::Base.RefValue{Any},::Type{T},dims::Vararg{Integer,N}) where {T,N}
+    storage[] === nothing && (storage[] = zeros(T,dims))
+    storage[]::Array{T,N}
 end
 
 #for op in (:+,:-,:*,:/,:\,:^)

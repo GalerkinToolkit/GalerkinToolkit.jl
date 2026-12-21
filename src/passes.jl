@@ -573,6 +573,7 @@ function ast_tabulate(ast, var_count = 0, loop_var_maxlength = Dict();
     var_alloc_shape = Dict()
     loop_index_range = Dict()
     var_alloc_index = Dict() # loop vars indexing alloc arrays
+    var_alloc_deps = Dict() # the same loops as a bitset, over all uses of the variable
     loop_index_depth = Dict()
     dependencies = []
     load_sources,definitions = ast_partial_load_info(ast)
@@ -613,8 +614,11 @@ function ast_tabulate(ast, var_count = 0, loop_var_maxlength = Dict();
         if haskey(loop_index_depth, var)
             return # skip loop vars
         end
-        # get lca 
-        lca_dependencies = lca_deps(define_deps, use_deps)
+        # get lca. The array needs the loops that any of its uses does not share with
+        # the definition: a use in the same point loop needs [dof], but a use in the
+        # point loop inside the element loop needs [dof,point].
+        lca_dependencies = lca_deps(define_deps, use_deps) | get(var_alloc_deps, var, 0)
+        var_alloc_deps[var] = lca_dependencies
 
 
         # if is alloc, then update alloc shape and alloc index
@@ -2793,9 +2797,16 @@ function ast_initialization_code_motion(ast; workspaces=false, workspace_backend
     merge!(scopes,Dict(name=>1 for name in parameter_names),Dict(name=>2 for name in allocation_names))
     aliases = Dict{Symbol,Any}()
     buffers = Set{Symbol}()
+    # Buffers bound directly to an allocation, and the tables among them: buffers
+    # filled once by an initialization loop and only read afterwards.
+    allocated_buffers = Set{Symbol}()
+    tables = Set{Symbol}()
     resolve(node) = constant_value(node,bound,aliases)
     function has_mutable_contents(node)
-        is_name(node) && return ast_leaf_value(node) in mutated || ast_leaf_value(node) in buffers
+        if is_name(node)
+            name = ast_leaf_value(node)
+            return (name in mutated || name in buffers) && !(name in tables)
+        end
         any(has_mutable_contents,ast_children(node))
     end
     function scope(node)
@@ -2847,6 +2858,107 @@ function ast_initialization_code_motion(ast; workspaces=false, workspace_backend
         resolve(callee) in buffer_functions
     end
 
+    function mentions(node,names)
+        is_name(node) && return ast_leaf_value(node) in names
+        is_form(node,:quote) && return false
+        any(child -> mentions(child,names),ast_children(node))
+    end
+    # Whether `names` appear only as arrays whose entries are read.
+    function reads_only(node,names)
+        local lhs, children
+        is_name(node) && return !(ast_leaf_value(node) in names)
+        is_form(node,:quote) && return true
+        if ast_is_definition(node) || is_update(node)
+            lhs = ast_is_definition(node) ? ast_lhs(node) : update_lhs(node)
+            if ast_is_index(lhs)
+                mentions(first(ast_children(lhs)),names) && return false
+                all(i -> reads_only(i,names),ast_children(lhs)[2:end]) || return false
+            else
+                reads_only(lhs,names) || return false
+            end
+            return reads_only(ast_is_definition(node) ? ast_rhs(node) : update_rhs(node),names)
+        end
+        children = ast_children(node)
+        if ast_is_index(node) && is_name(first(children))
+            return all(i -> reads_only(i,names),children[2:end])
+        end
+        all(child -> reads_only(child,names),children)
+    end
+    # Element-independent tables (built by ast_tabulate before the element loop).
+    # A loop is moved to the initialization when it writes only entries of
+    # buffers allocated there (its tables), reads only initialization values, its
+    # own locals and tables, and the tables are not used before it and only read
+    # after it. Returns the tables and the scope (0 captured data, 1 parameters),
+    # or nothing.
+    function table_fill(loop,previous,following)
+        local written = Set{Symbol}()
+        local supported = true
+        function collect_writes(node)
+            local lhs
+            if ast_is_loop(node)
+                collect_writes(ast_loop_body(node))
+            elseif ast_is_block(node)
+                foreach(collect_writes,ast_children(node))
+            elseif ast_is_definition(node) || is_update(node)
+                lhs = ast_is_definition(node) ? ast_lhs(node) : update_lhs(node)
+                if ast_is_index(lhs) && is_name(first(ast_children(lhs)))
+                    push!(written,ast_leaf_value(first(ast_children(lhs))))
+                elseif !is_name(lhs)
+                    supported = false
+                end
+            elseif !(ast_is_leaf(node) && !is_name(node))
+                # Effect calls and other control flow stay in the kernel.
+                supported = false
+            end
+        end
+        collect_writes(loop)
+        supported && !isempty(written) || return nothing
+        all(name -> name in allocated_buffers && get(scopes,name,2) < 2,written) || return nothing
+        any(statement -> mentions(statement,written),previous) && return nothing
+        all(statement -> reads_only(statement,written),following) || return nothing
+        level = maximum(name -> scopes[name],written)
+        new_tables = setdiff(written,tables)
+        union!(tables,new_tables)
+        function visit(node)
+            local signature, lhs, rhs, dependency, safe, name
+            if ast_is_loop(node)
+                signature = ast_loop_signature(node)
+                ast_is_definition(signature) && is_name(ast_lhs(signature)) || return false
+                dependency,safe = scope(ast_rhs(signature))
+                safe || return false
+                level = max(level,dependency)
+                scopes[ast_leaf_value(ast_lhs(signature))] = dependency
+                return visit(ast_loop_body(node))
+            elseif ast_is_block(node)
+                return all(visit,ast_children(node))
+            elseif ast_is_definition(node) || is_update(node)
+                lhs = ast_is_definition(node) ? ast_lhs(node) : update_lhs(node)
+                rhs = ast_is_definition(node) ? ast_rhs(node) : update_rhs(node)
+                dependency,safe = scope(rhs)
+                safe || return false
+                if is_name(lhs)
+                    name = ast_leaf_value(lhs)
+                    ast_is_definition(node) || (dependency = max(dependency,get(scopes,name,2)))
+                    scopes[name] = dependency
+                else
+                    for index in ast_children(lhs)[2:end]
+                        level_index,safe = scope(index)
+                        safe || return false
+                        dependency = max(dependency,level_index)
+                    end
+                end
+                level = max(level,dependency)
+                return true
+            end
+            true
+        end
+        if !visit(loop) || max(level,guard_scope) > 1
+            setdiff!(tables,new_tables)
+            return nothing
+        end
+        written,max(level,guard_scope)
+    end
+
     # Keep the empty-domain protection around initialization as well as execution.
     guard = nothing
     guard_node = nothing
@@ -2869,6 +2981,16 @@ function ast_initialization_code_motion(ast; workspaces=false, workspace_backend
     execution = Any[]
     workspace_buffers = Set{Symbol}()
     for (i,statement) in enumerate(statements)
+        if ast_is_loop(statement)
+            table_loop = table_fill(statement,execution,statements[i+1:end])
+            if table_loop !== nothing
+                filled,fill_scope = table_loop
+                push!(fill_scope == 0 ? setup : refresh,statement)
+                # One table for all workers: not part of the private workspace.
+                setdiff!(workspace_buffers,filled)
+                continue
+            end
+        end
         if !(ast_is_definition(statement) && is_name(ast_lhs(statement)))
             if ast_is_call(statement) || ast_is_definition(statement) || is_update(statement)
                 push!(execution,statement)
@@ -2904,9 +3026,22 @@ function ast_initialization_code_motion(ast; workspaces=false, workspace_backend
             if is_buffer || (is_name(value_expr) && ast_leaf_value(value_expr) in buffers)
                 push!(buffers,binding)
             end
+            is_buffer && push!(allocated_buffers,binding)
         else
             push!(execution,statement)
         end
+    end
+    # A table refreshed with the parameters keeps its storage between updates.
+    for (i,statement) in enumerate(refresh)
+        ast_is_definition(statement) && is_name(ast_lhs(statement)) || continue
+        ast_leaf_value(ast_lhs(statement)) in tables || continue
+        # alloc_zeros(name, T, dims...) or zeros(T, dims...)
+        args = ast_children(ast_rhs(statement))
+        type_and_dims = args[(ast_leaf_value(first(args)) === :alloc_zeros ? 3 : 2):end]
+        storage = ast_leaf(codegen_name(:table_storage))
+        push!(setup,ast_definition(storage,ast_call(:(GT.table_storage))))
+        refresh[i] = ast_definition(ast_lhs(statement),
+            ast_call(:(GT.stored_table),storage,type_and_dims...))
     end
 
     kernel_args = first(ast_children(kernel))
@@ -2966,24 +3101,18 @@ function ast_assembly_workspaces(captured,parameters,kernel,setup,refresh,execut
     shared_setup = split_initialization(setup)
     shared_refresh = split_initialization(refresh)
     workspace = codegen_name(:workspace)
-    previous = codegen_name(:previous_workspace)
-    factory_body = Any[]
     kernel_setup = Any[]
     buffers = Symbol[]
     for statement in private_setup
         if statement isa Expr && statement.head === :(=) && first(statement.args) in buffer_names
-            binding,allocation = statement.args
+            binding = first(statement.args)
             push!(buffers,binding)
-            slot = length(buffers)
-            push!(factory_body,:($binding = GT.reuse_assembly_buffer($previous,$slot,$(allocation.args...))))
-            push!(kernel_setup,:($binding = $workspace[$slot]))
+            push!(kernel_setup,:($binding = $workspace[$(length(buffers))]))
         else
-            push!(factory_body,statement)
             push!(kernel_setup,statement)
         end
     end
-    push!(factory_body,:(GT.reuse_assembly_workspace($previous,($(buffers...),))))
-    factory = Expr(:(->),previous,Expr(:block,factory_body...))
+    factory = Expr(:(->),Expr(:tuple),Expr(:block,private_setup...,:(($(buffers...),))))
     fixed_factory = all(private_setup) do statement
         ast_is_definition(statement) && get(scopes,ast_leaf_value(ast_lhs(statement)),2) == 0
     end
@@ -2998,7 +3127,7 @@ function ast_assembly_workspaces(captured,parameters,kernel,setup,refresh,execut
     worker_kernel = Expr(:(->),new_args,Expr(:block,kernel_setup...,execution...))
     prepared = :(GT.PreparedElementAssembly($worker_kernel,$factory))
     noop_kernel = Expr(:(->),new_args,:(nothing))
-    noop = :(GT.PreparedElementAssembly($noop_kernel, _ -> ()))
+    noop = :(GT.PreparedElementAssembly($noop_kernel, () -> ()))
     parameter_args = first(ast_children(parameters))
     parameter_body = Expr(:block,shared_refresh...,prepared)
     if guard !== nothing && guard_scope == 1
@@ -3137,7 +3266,7 @@ end
 # Pure, cheap getters evaluated during fusion to canonicalize shared objects.
 fused_navigation_getters() = (domain, mesh, field, topology)
 # Calls creating private (mutable) buffers; never merged between kernels.
-fused_buffer_functions() = (alloc_zeros, zeros)
+fused_buffer_functions() = (alloc_zeros, zeros, table_storage)
 
 function ast_resolve_function(node)
     if node isa Symbol

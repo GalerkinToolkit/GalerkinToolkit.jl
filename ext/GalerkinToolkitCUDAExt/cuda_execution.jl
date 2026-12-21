@@ -39,17 +39,37 @@ function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
     Adapt.adapt(CuArray,GT.to_layout(allocation,GT.EntryMajorLayout()))
 end
 
-struct CUDAAssemblyRunner{K,D,A}
+struct CUDAAssemblyRunner{K,D,A,R}
     kernel::K
     data::D
     argument::A
     nelements::Int
     execution::GT.CUDAExecution
+    # Parameter-dependent tables: host refresh function (or nothing) and their
+    # device copies, allocated at the first launch.
+    refresh::R
+    tables::Base.RefValue{Any}
 end
 
 function GT.assembly_runner(execution::GT.CUDAExecution,prepared::CUDAAssemblyProgram,
         argument,nelements)
-    CUDAAssemblyRunner(prepared.kernel,prepared.data,argument,Int(nelements),execution)
+    CUDAAssemblyRunner(prepared.kernel,prepared.data,argument,Int(nelements),execution,
+        prepared.refresh,Base.RefValue{Any}(nothing))
+end
+
+# Fill the parameter-dependent tables on the host and copy them to the device;
+# they follow the parameters in the launch argument. Copies are ordered after
+# the previous launches on the task's stream.
+function cuda_launch_parameters(runner::CUDAAssemblyRunner,parameters)
+    (;refresh,tables) = runner
+    refresh === nothing && return parameters
+    hosts = refresh(parameters...)
+    if tables[] === nothing
+        tables[] = map(CuArray,hosts)
+    else
+        foreach(copyto!,tables[],hosts)
+    end
+    (parameters...,tables[]...)
 end
 
 function GT.assembly_runner(::GT.CUDAExecution,prepare,argument,nelements)
@@ -82,6 +102,10 @@ end
 
 function (runner::CUDAAssemblyRunner)(parameters::Tuple)
     runner.nelements == 0 && return nothing
+    launch_assembly_kernel(runner,cuda_launch_parameters(runner,parameters))
+end
+
+function launch_assembly_kernel(runner::CUDAAssemblyRunner,parameters::Tuple)
     threads = runner.execution.threads
     blocks = cld(runner.nelements,threads)
     # Keep even the final grid-stride increment representable in the index type.

@@ -285,40 +285,11 @@ function (runner::AssemblyRunner)(parameters::P) where P
     nothing
 end
 
-# The generated kernel closes over shared inputs. Only marked allocation sites
-# belong to its workspace; the factory reuses those arrays between updates.
+# The generated kernel closes over shared inputs. The buffers of the marked
+# allocation sites are private to a worker: `workspace_factory()` allocates them.
 struct PreparedElementAssembly{K,F}
     kernel::K
     workspace_factory::F
-end
-
-@inline reuse_assembly_buffer(::Nothing,slot,allocator,args...) = allocator(args...)
-
-@inline function reuse_assembly_buffer(previous::Tuple,slot,allocator,args...)
-    slot > length(previous) && return allocator(args...)
-    reuse_assembly_buffer(previous[slot],allocator,args...)
-end
-
-@inline function reuse_assembly_buffer(buffer,::typeof(zeros),::Type{T},dims::Integer...) where T
-    eltype(buffer) === T && size(buffer) == dims ? buffer : zeros(T,dims...)
-end
-
-@inline reuse_assembly_buffer(buffer,allocator,args...) = allocator(args...)
-@inline reuse_assembly_workspace(previous,current) = current
-@inline reuse_assembly_workspace(previous::Tuple,current::Tuple) = previous === current ? previous : current
-
-mutable struct AssemblyWorkerBatch{K,F,A}
-    kernel::K
-    factory::F
-    argument::A
-end
-
-mutable struct AssemblyWorkerRecord{B,C}
-    batch::B
-    worker::C
-    # Host-side state can change type with the parameters. The worker enters
-    # a function barrier before preparing scratch and running the kernel.
-    workspace::Any
 end
 
 mutable struct ThreadedAssemblyRunner{F,A,E}
@@ -327,112 +298,61 @@ mutable struct ThreadedAssemblyRunner{F,A,E}
     execution::E
     nelements::Int
     nworkers::Int
-    # Parameter updates can change scratch types. A function barrier keeps this
-    # host-side state out of the specialized element kernel.
+    # One workspace per worker, allocated at the first run and kept for all updates:
+    # nothing, or a Vector with the concrete workspace type.
     workspaces::Any
-    worker_records::Any
     tasks::Vector{Task}
 end
 
 function ThreadedAssemblyRunner(prepare,argument,nelements,execution::CPUThreadedExecution)
     nworkers = min(nelements,execution.workers)
     ThreadedAssemblyRunner(prepare,argument,execution,Int(nelements),nworkers,
-        nothing,nothing,Vector{Task}(undef,nworkers))
+        nothing,Vector{Task}(undef,nworkers))
 end
 
 assembly_runner(::SerialExecution,prepare,argument,nelements) = AssemblyRunner(prepare,argument)
 assembly_runner(execution::CPUThreadedExecution,prepare,argument,nelements) =
     ThreadedAssemblyRunner(prepare,argument,nelements,execution)
 
-@inline previous_assembly_workspace(::Nothing,id) = nothing
-@inline previous_assembly_workspace(workspaces,id) = workspaces[id]
-
-@inline assembly_workspace_pool(previous::Vector{W},workspace::W,n) where W = previous
-@inline assembly_workspace_pool(previous,workspace::W,n) where W = Vector{W}(undef,n)
-
-function collect_assembly_workspaces(previous,first_workspace::W,records) where W
-    workspaces = assembly_workspace_pool(previous,first_workspace,length(records))
-    workspaces[1] = first_workspace
-    for id in 2:length(records)
-        workspaces[id] = records[id].workspace::W
-    end
-    workspaces
-end
-
-function collect_assembly_workspaces(previous::Vector{W},records) where W
-    first_workspace = first(records).workspace
-    first_workspace isa W || return collect_assembly_workspaces(previous,first_workspace,records)
-    for id in eachindex(records)
-        previous[id] = records[id].workspace::W
-    end
-    previous
-end
-
-collect_assembly_workspaces(previous,records) =
-    collect_assembly_workspaces(previous,first(records).workspace,records)
-
-@inline function assembly_worker_records(records,kernel::K,factory::F,argument::A,previous,
-        ::CPUThreadedExecution{D},nelements,nworkers) where {K,F,A,D}
-    B = AssemblyWorkerBatch{K,F,A}
-    R = AssemblyWorkerRecord{B,AssemblyWorker{D,Int}}
-    if records isa Vector{R}
-        batch = first(records).batch
-        batch.kernel = kernel
-        batch.factory = factory
-        batch.argument = argument
-        return records
-    end
-    batch = AssemblyWorkerBatch(kernel,factory,argument)
-    [AssemblyWorkerRecord(batch,AssemblyWorker(id,nworkers,nelements,Val(D)),
-        previous_assembly_workspace(previous,id)) for id in 1:nworkers]
-end
-
-function run_element_worker!(record::AssemblyWorkerRecord)
-    run_element_worker!(record,record.workspace)
-end
-
-function run_element_worker!(record::AssemblyWorkerRecord,previous)
-    batch = record.batch
-    workspace = batch.factory(previous)
-    batch.kernel(batch.argument,workspace,record.worker)
-    workspace === previous || (record.workspace = workspace)
-    nothing
-end
-
-function run_element_workers!(records,tasks)
-    @sync for id in eachindex(records)
-        record = records[id]
-        tasks[id] = Threads.@spawn run_element_worker!($record)
-    end
-    nothing
-end
-
 function (runner::ThreadedAssemblyRunner)(parameters::P) where P
     runner.nworkers == 0 && return nothing
-    runner.workspaces = prepare_element_ranges!(runner,parameters,runner.workspaces)
+    if runner.workspaces === nothing
+        workspaces = Vector{Any}(undef,runner.nworkers)
+        run_element_workers!(runner,parameters,workspaces)
+        runner.workspaces = map(identity,workspaces) # concrete element type
+    else
+        run_element_workers!(runner,parameters,runner.workspaces)
+    end
     nothing
 end
 
-function prepare_element_ranges!(runner::ThreadedAssemblyRunner,parameters::P,previous) where P
-    # Specialize on the cached record type before refreshing shared closures.
-    prepare_element_ranges!(runner,parameters,previous,runner.worker_records)
+# Function barrier: specialized on the workspace type.
+function run_element_workers!(runner::ThreadedAssemblyRunner{F,A,CPUThreadedExecution{D}},
+        parameters::P,workspaces) where {F,A,D,P}
+    (;argument,nelements,nworkers,tasks) = runner
+    prepared = runner.prepare(parameters...)
+    if nworkers == 1
+        run_element_worker!(prepared,argument,workspaces,AssemblyWorker(1,1,nelements,Val(D)))
+        return nothing
+    end
+    @sync for id in 1:nworkers
+        worker = AssemblyWorker(id,nworkers,nelements,Val(D))
+        tasks[id] = Threads.@spawn run_element_worker!(prepared,argument,workspaces,worker)
+    end
+    nothing
 end
 
-function prepare_element_ranges!(runner::ThreadedAssemblyRunner{F,A,CPUThreadedExecution{D}},
-        parameters::P,previous,records) where {F,A,D,P}
-    prepared = runner.prepare(parameters...)
-    if runner.nworkers == 1
-        workspace = prepared.workspace_factory(previous_assembly_workspace(previous,1))
-        prepared.kernel(runner.argument,workspace,AssemblyWorker(1,1,runner.nelements,Val(D)))
-        workspaces = assembly_workspace_pool(previous,workspace,1)
-        workspaces[1] = workspace
-        return workspaces
-    end
-    records = assembly_worker_records(records,prepared.kernel,prepared.workspace_factory,
-        runner.argument,previous,runner.execution,runner.nelements,runner.nworkers)
-    runner.worker_records = records
-    run_element_workers!(records,runner.tasks)
-    collect_assembly_workspaces(previous,records)
+# First run: each worker allocates its workspace in its own task.
+function run_element_worker!(prepared,argument,workspaces::Vector{Any},worker)
+    workspace = prepared.workspace_factory()
+    workspaces[worker.id] = workspace
+    prepared.kernel(argument,workspace,worker)
+    nothing
+end
+
+function run_element_worker!(prepared,argument,workspaces,worker)
+    prepared.kernel(argument,workspaces[worker.id],worker)
+    nothing
 end
 
 # Store scalar results instead of boxing them on return from invokelatest.

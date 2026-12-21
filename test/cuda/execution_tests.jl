@@ -269,6 +269,64 @@ end
     @test GT.update_matrix!(A,cache) === A
 end
 
+@testset "Generated CUDA element-independent tables" begin
+    # u*v tabulates the products of the shape functions per point, [dof,dof,point]: one
+    # table in device memory for all threads (2 MiB at Q3, which per thread did not launch).
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    one_field = GT.analytical_field(x -> 1.0,omega)
+    for k in (1,2,3)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        n = (k+1)^3
+        expected = GT.assemble_matrix((u,v)->GT.∫(x->one_field(x)*u(x)*v(x),measure),Float64,V,V)
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V;
+            execution=GT.CUDAExecution(),assembly_method,reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ expected
+        runner = only(cache.loops)
+        @test runner.refresh === nothing
+        k >= 2 && @test count(x -> x isa CuArray && length(x) == n^2*n,runner.data) == 1
+        @test GT.update_matrix!(A,cache) === A
+        @test SparseMatrixCSC(A) ≈ expected
+
+        # With a parameter, the table is filled on the host and copied at every launch.
+        scale = 1.25
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->scale*u(x)*v(x),measure),Float64,V,V;
+            execution=GT.CUDAExecution(),assembly_method,parameters=(scale,),reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ scale*expected
+        runner = only(cache.loops)
+        @test runner.refresh !== nothing
+        tables = runner.tables[]
+        @test all(x -> x isa CuArray,tables)
+        for factor in (3.0,0.5)
+            @test GT.update_matrix!(A,cache;parameters=(factor,)) === A
+            @test SparseMatrixCSC(A) ≈ factor*expected
+            @test runner.tables[] === tables
+        end
+    end
+end
+
+@testset "Generated CUDA convection-reaction matrix" begin
+    # The shape function values of v are used in the element loop (convection) and in the
+    # element-independent table (reaction). The reference is assembled term by term.
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    velocity = GT.uniform_quantity(SVector(1.0,2.0,3.0))
+    s = 1.25
+    convection = (u,v,x)->dot(ForwardDiff.gradient(u,x),velocity)*v(x)
+    for k in (1,2,3)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        C = GT.assemble_matrix((u,v)->GT.∫(x->convection(u,v,x),measure),Float64,V,V)
+        M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->convection(u,v,x)+s*u(x)*v(x),measure),
+            Float64,V,V;execution=GT.CUDAExecution(),assembly_method,parameters=(s,),reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ C+s*M rtol=2e-11
+        @test GT.update_matrix!(A,cache;parameters=(2.5,)) === A
+        @test SparseMatrixCSC(A) ≈ C+2.5*M rtol=2e-11
+    end
+end
+
 @testset "Generated CUDA coordinates and rectangular CG matrix" begin
     mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
     mesh = GT.replace_node_coordinates(mesh,

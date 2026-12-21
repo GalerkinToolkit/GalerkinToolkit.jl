@@ -522,6 +522,44 @@ end
     end
 end
 
+# Terms with and without element-dependent factors in one integrand use the same shape
+# function values in the element loop and in a table filled before it. The references are
+# assembled term by term, or are multiples of the mass matrix, so that no reference
+# contains such a combination.
+@testset "Integrands with element-dependent and independent terms" begin
+    gradient = ForwardDiff.gradient
+    velocity = GT.uniform_quantity(SVector(1.0,2.0,3.0))
+    s = 1.25
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
+    omega = GT.interior(mesh)
+    three = GT.analytical_field(x->3.0,omega)
+    for k in (1,2,3)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        three_h = GT.interpolate(three,V)
+        assemble = (f;kwargs...) -> GT.assemble_matrix((u,v)->GT.∫(x->f(u,v,x),measure),Float64,V,V;kwargs...)
+        M = assemble((u,v,x)->u(x)*v(x))
+        @test sum(M) ≈ 1
+        C = assemble((u,v,x)->(gradient(u,x)⋅velocity)*v(x))
+        convection_reaction = (u,v,x)->(gradient(u,x)⋅velocity)*v(x)+s*u(x)*v(x)
+        for execution in (GT.SerialExecution(),GT.CPUThreadedExecution(workers=3))
+            @test assemble(convection_reaction;execution) ≈ C+s*M rtol=1e-13
+            @test assemble((u,v,x)->three(x)*u(x)*v(x)+s*u(x)*v(x);execution) ≈ (3+s)*M rtol=1e-13
+        end
+        # The reaction coefficient as a parameter: the table is refilled at every update.
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->convection_reaction(u,v,x),measure),Float64,V,V;
+            parameters=(s,),reuse=Val(true))
+        @test A ≈ C+s*M rtol=1e-13
+        GT.update_matrix!(A,cache;parameters=(2.5,))
+        @test A ≈ C+2.5*M rtol=1e-13
+        # Two integrals over one measure are merged into one integrand.
+        separate = (u,v)->GT.∫(x->three_h(x)*u(x)*v(x),measure)+GT.∫(x->s*u(x)*v(x),measure)
+        @test GT.assemble_matrix(separate,Float64,V,V) ≈ (3+s)*M rtol=1e-13
+        b = GT.assemble_vector(v->GT.∫(x->three(x)*v(x)+s*v(x),measure),Float64,V)
+        @test b ≈ (3+s)*M*ones(size(M,2)) rtol=1e-13
+    end
+end
+
 @testset "Merged measures and fused initialization" begin
     mesh = GT.cartesian_mesh((0,1,0,1),(4,3);simplexify=false)
     omega = GT.interior(mesh)
