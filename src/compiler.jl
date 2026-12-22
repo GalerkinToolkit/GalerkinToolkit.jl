@@ -1803,14 +1803,16 @@ function generate_assemble_vectors(execution::AbstractAssemblyExecution,
         parameters=(),optimize_options=nothing)
     with_codegen_names() do
         terms = map(contributions,allocations) do contribution,allocation
-            optimize(write_assemble_vector(contribution,space;optimize_options,allocation))
+            optimize(write_assemble_vector(contribution,space;optimize_options,allocation,
+                workspace_backend=execution))
         end
         fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
             workspaces=assembly_uses_workers(execution))
     end
 end
 
-function write_assemble_vector(contribution::DomainContribution,space::AbstractSpace;optimize_options=nothing,allocation=nothing)
+function write_assemble_vector(contribution::DomainContribution,space::AbstractSpace;
+        optimize_options=nothing,allocation=nothing,workspace_backend=nothing)
     quadrature = GT.quadrature(contribution)
     domain = GT.domain(quadrature)
     arity = Val(1)
@@ -1823,7 +1825,8 @@ function write_assemble_vector(contribution::DomainContribution,space::AbstractS
 
     field_n_faces_around = [max_num_faces_around(GT.domain(field_space),domain) for field_space in fields(space)]
 
-    VectorAssemblyTerm(term,space_term,quadrature_term,alloc,alloc_arg,index,field_n_faces_around,optimize_options)
+    VectorAssemblyTerm(term,space_term,quadrature_term,alloc,alloc_arg,index,field_n_faces_around,
+        optimize_options,workspace_backend)
 end
 
 
@@ -2102,6 +2105,7 @@ struct VectorAssemblyTerm <: AbstractTerm
     index::Index{1}
     field_n_faces_around::Vector{Int}
     optimize_options
+    workspace_backend::Any
 end
 
 struct MatrixAssemblyTerm <: AbstractTerm
@@ -2172,8 +2176,9 @@ end
 
 function replace_dependencies(term::VectorAssemblyTerm,dependencies)
     (term2,space,quadrature,alloc) = dependencies
-    (;alloc_arg,index,field_n_faces_around,optimize_options) = term
-    VectorAssemblyTerm(term2,space,quadrature,alloc,alloc_arg,index,field_n_faces_around,optimize_options)
+    (;alloc_arg,index,field_n_faces_around,optimize_options,workspace_backend) = term
+    VectorAssemblyTerm(term2,space,quadrature,alloc,alloc_arg,index,field_n_faces_around,
+        optimize_options,workspace_backend)
 end
 
 
@@ -2199,7 +2204,7 @@ end
 function expression(term::VectorAssemblyTerm)
     (term2,space,quadrature,alloc) = map(expression,dependencies(term))
     term2 = ast_lift_blocks(term2)
-    # TODO: Pass the execution policy through the vector term and prepare Jacobian coordinates here.
+    term2 = ast_prepare_element_coordinates(term2,term.workspace_backend)
     (alloc_arg,face,point,field,face_around,node,component) = bindings(term)
     options = term.optimize_options
     # dof_v = :($dof -> $term2)
@@ -2221,15 +2226,24 @@ function expression(term::VectorAssemblyTerm)
 
     # For uniform reference elements and quadrature rules, these are exact counts.
     npoints = max_num_points(prototype(term.quadrature))
-    dofs = field_dofs_expr(prototype(term.space), GT.domain(prototype(term.quadrature)),
-        space, quadrature, field, face, face_around)
     alloc_prototype = prototype(term.alloc)
     scalar_type = alloc_prototype isa Symbol ? nothing : eltype(alloc_prototype)
+    # An element vector is an element CSC block with one column if the allocation has
+    # prepared positions; other allocations take the DOF IDs.
+    has_positions = has_vector_positions(alloc_prototype)
+    contribution = if has_positions
+        values -> :(GT.contribute_element!($alloc,$values,$field,1,$face,$face_around,1))
+    else
+        dofs = field_dofs_expr(prototype(term.space), GT.domain(prototype(term.quadrature)),
+            space, quadrature, field, face, face_around)
+        values -> :(GT.contribute!($alloc,$values,$dofs,$field))
+    end
     body = generate_vector_assembly_template(term2, term.field_n_faces_around, (space, quadrature, alloc), loop_vars;
-        npoints, dofs, scalar_type, field_dof_layouts = field_dof_layouts(prototype(term.space)))
+        npoints, contribution, scalar_type, field_dof_layouts = field_dof_layouts(prototype(term.space)))
 
     non_unroll_loop_vars = Set([point])
     body_optimized = ast_optimize_with_options(body, non_unroll_loop_vars, options)
+    has_positions && (body_optimized = substitute_element_csc_contribution_bases(body_optimized,alloc_prototype))
     expr = :($alloc_arg->$body_optimized)
 
     expr
@@ -2239,7 +2253,7 @@ end
 function expression(term::MatrixAssemblyTerm)
     (term2,space_trial,space_test,quadrature,alloc) = map(expression,dependencies(term))
     term2 = ast_lift_blocks(term2)
-    term2 = ast_prepare_jacobian_coordinates(term2,term.workspace_backend)
+    term2 = ast_prepare_element_coordinates(term2,term.workspace_backend)
     (alloc_arg,face,point,field_trial,field_test,face_around_trial,face_around_test,
         node_trial,node_test,component_trial,component_test) = bindings(term)
     options = term.optimize_options
@@ -2355,8 +2369,8 @@ function matrix_contribution_expr(alloc_prototype,values,prototypes,dependencies
 end
 
 function literal_element_csc_contribution_layout(alloc_prototype,field_i,field_j,side_i,side_j)
-    alloc_prototype isa MatrixAllocation || return nothing
-    is_element_csc_allocation(alloc_prototype.allocation) || return nothing
+    alloc_prototype isa AssemblyAllocation || return nothing
+    is_element_csc_allocation(alloc_prototype.allocation) || has_vector_positions(alloc_prototype) || return nothing
     all(x->x isa Integer,(field_i,field_j)) || return nothing
     alloc = alloc_prototype.allocation
     while alloc isa MonolithicAssemblyAllocation
@@ -2364,7 +2378,7 @@ function literal_element_csc_contribution_layout(alloc_prototype,field_i,field_j
         alloc.block_mask[field_i,field_j] || return (-1,0,0)
         alloc = alloc.allocation
     end
-    cache = if alloc isa ElementCSCMatrixAllocation
+    cache = if alloc isa Union{ElementCSCMatrixAllocation,DirectVectorAllocation}
         length(alloc.domain_caches) == 1 || return nothing
         only(alloc.domain_caches)
     elseif alloc isa ElementCSCDomainAllocation
@@ -3079,8 +3093,9 @@ end
 # TODO: Rename template locals such as `domain` to avoid shadowing getter functions,
 # then use consistent unqualified getter expressions in the compiler.
 function generate_vector_assembly_template(term, field_n_faces_around, dependencies, bindings;
-    npoints, field_dof_layouts, dofs, scalar_type=nothing)
+    npoints, field_dof_layouts, contribution, scalar_type=nothing)
     # dependencies: (space, quadrature, alloc)
+    # contribution: the scatter call as a function of the element vector of a field and side
     # bindings: (face, point, field, face_around, node, component)
     # Node and component loops as in generate_matrix_assembly_template: the element vector of
     # a field is a (C, nnodes) array, whose column-major linear index is the local DOF, if a
@@ -3147,9 +3162,7 @@ function generate_vector_assembly_template(term, field_n_faces_around, dependenc
             for $field_symbol in 1:$nfields
                 n_faces_around_contribute = $field_n_faces_around[$field_symbol]
                 for $face_around_symbol in 1:n_faces_around_contribute
-                    GT.contribute!($alloc,$element_values,
-                                        $dofs,
-                                        $field_symbol)
+                    $(contribution(element_values))
                 end
 
             end

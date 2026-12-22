@@ -968,4 +968,76 @@ end
     @test GT.assemble_matrix(stokes,Float64,X,X) ≈ GT.assemble_matrix(stokes,Float64,X,X;assembly_method=csc)
 end
 
+# Element vectors are element CSC blocks with one column. COO vectors scatter by DOF IDs
+# (GT.contribute!), so they are an independent reference for the prepared positions.
+@testset "Position tables of element vectors" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,2);simplexify=false)
+    GT.group_interior_faces!(mesh;group_name="interior faces")
+    GT.group_faces(mesh,2)["some cells"] = Int32[5,2]
+    GT.group_faces(mesh,2)["no cells"] = Int32[]
+    omega,gamma = GT.interior(mesh),GT.boundary(mesh)
+    lambda = GT.skeleton(mesh;group_names=["interior faces"])
+    some,none = GT.interior(mesh;group_names=["some cells"]),GT.interior(mesh;group_names=["no cells"])
+    dO,dG,dL,dS,dN = map(domain->GT.measure(domain,4),(omega,gamma,lambda,some,none))
+    f = GT.analytical_field(x->1+x[1]+3x[2]^2,omega)
+    g = GT.analytical_field(x->GT.SVector(1+x[1],x[2]-2),omega)
+    scalar(k;kwargs...) = GT.lagrange_space(omega,k;kwargs...)
+    vector(k;kwargs...) = GT.lagrange_space(omega,k;tensor_size=Val((2,)),kwargs...)
+    discontinuous = (;continuous=Val(false))
+    clamped = (;dirichlet_boundary=gamma)
+    volume(v) = GT.∫(x->f(x)*v(x),dO)
+    cases = [
+        ("volume, boundary and overlapping domains",scalar(2;clamped...),
+            v->volume(v)+GT.∫(x->2v(x),dS)+GT.∫(x->v(x),dN)+GT.∫(x->f(x)*v(x),dG),(;)),
+        ("skeleton sides",scalar(1;discontinuous...),
+            v->volume(v)+GT.∫(x->f(x)*(v[1](x)-3v[2](x)),dL)+GT.∫(x->v(x),dG),(;)),
+        ("vector-valued",vector(2;clamped...),v->GT.∫(x->g(x)⋅v(x),dO),(;)),
+        ("two fields",GT.cartesian_product(vector(2;clamped...),scalar(1)),
+            ((v,q),)->GT.∫(x->g(x)⋅v(x)+f(x)*q(x),dO)+GT.∫(x->q(x),dG),(;)),
+        ("masked field",GT.cartesian_product(scalar(2),scalar(1;clamped...)),
+            ((v,q),)->GT.∫(x->v(x)+f(x)*q(x),dO),(;vector=(;block_mask=Bool[false,true]))),
+        ("boundary multiplier",GT.cartesian_product(scalar(2),GT.lagrange_space(gamma,1)),
+            ((v,q),)->volume(v)+GT.∫(x->f(x)*q(x)+v(x),dG),(;)),
+    ]
+    coo = (;vector=GT.monolithic_assembly(GT.coo_assembly()))
+    @testset "$name" for (name,V,l,assembly_options) in cases
+        for free_or_dirichlet in (GT.FREE,GT.DIRICHLET)
+            free_or_dirichlet == GT.DIRICHLET && GT.num_dirichlet_dofs(V) == 0 && continue
+            kwargs = (;free_or_dirichlet,assembly_options)
+            expected = GT.assemble_vector(l,Float64,V;assembly_method=coo,kwargs...)
+            @test any(!iszero,expected)
+            executions = free_or_dirichlet == GT.FREE ?
+                (GT.SerialExecution(),GT.CPUThreadedExecution(workers=2)) : (GT.SerialExecution(),)
+            for execution in executions
+                b,cache = GT.assemble_vector(l,Float64,V;execution,reuse=Val(true),kwargs...)
+                @test GT.has_vector_positions(cache.alloc)
+                @test b ≈ expected rtol=1e-12
+                @test GT.update_vector!(b,cache) ≈ expected rtol=1e-12
+            end
+        end
+    end
+    # The table: one entry per local DOF, zero for the DOFs that are not selected.
+    V = scalar(2;clamped...)
+    for (selection,position) in ((GT.FREE,dof->max(dof,0)),(GT.DIRICHLET,dof->max(-dof,0)))
+        alloc = GT.allocate_vector(Float64,V,some,none;free_or_dirichlet=selection)
+        cache,empty_cache = alloc.allocation.domain_caches
+        dofs = GT.dofs_accessor(V,some)
+        @test cache.positions == stack(face->position.(dofs(face,1)),1:GT.num_faces(some))
+        @test size(empty_cache.positions) == (0,0) && only(empty_cache.block_offsets) == -1
+        argument = GT.vector_assembly_contribution_allocation(alloc,1)
+        @test argument.allocation.nzval === alloc.allocation.vector
+        @test argument.allocation.cache === cache
+        values = randn(9)
+        for element in 1:GT.num_faces(some)
+            GT.contribute_element!(argument,values,1,1,element)
+        end
+        expected = zero(alloc.allocation.vector)
+        for element in 1:GT.num_faces(some), i in 1:9
+            p = position(dofs(element,1)[i])
+            p == 0 || (expected[p] += values[i])
+        end
+        @test GT.compress(alloc) ≈ expected
+    end
+end
+
 end

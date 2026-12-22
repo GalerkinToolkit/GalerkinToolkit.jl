@@ -37,6 +37,10 @@ end
     end
 end
 
+# An element vector is a block with one column.
+@inline block_size(vals::AbstractVector) = (length(vals),1)
+@inline block_size(vals) = size(vals)
+
 # The generated caller supplies the packed shape and lookup width from the host.
 # Plain loops for every block size: one lookup and one atomic per entry. (Grouped lookups
 # raise register pressure, which can worsen the schedule of the whole kernel.)
@@ -45,7 +49,7 @@ end
     base == -1 && return nothing
     alloc = GT.element_csc_matrix_storage(malloc.allocation)
     cache = GT.element_csc_single_domain_cache(alloc)
-    if size(vals) == S
+    if block_size(vals) == S
         lookup,offset,stride = cuda_scatter_lookup(cache.positions,face,base,I)
         cuda_scatter_dofs!(alloc.nzval,lookup,vals,offset,stride,shape)
     else
@@ -65,7 +69,7 @@ end
         shape::Val{S},strides::Val{R},::Type{I}) where {S,R,I}
     alloc = GT.element_csc_matrix_storage(malloc.allocation)
     cache = GT.element_csc_single_domain_cache(alloc)
-    if size(vals) == S
+    if block_size(vals) == S
         lookup,offset,stride = cuda_scatter_lookup(cache.positions,face,base,I)
         cuda_scatter_dofs!(alloc.nzval,lookup,vals,offset,stride,shape,strides)
     else

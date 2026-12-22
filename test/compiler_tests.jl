@@ -493,7 +493,13 @@ end
     @test !occursin("num_points_accessor",string(vector_expr))
     @test !occursin("max_num_reference_dofs",string(vector_expr))
     @test !occursin("dofs_accessor",string(vector_expr))
-    @test occursin("DOFData",string(vector_expr))
+    # Prepared positions replace the DOF IDs, except for storage without them.
+    @test occursin("contribute_element_block!",string(vector_expr))
+    @test !occursin("DOFData",string(vector_expr))
+    coo = GT.allocate_vector(Float32,test,GT.domain(vector_contribution);
+        assembly_method=(;vector=GT.monolithic_assembly(GT.coo_assembly())))
+    coo_term = GT.optimize(GT.write_assemble_vector(vector_contribution,test;allocation=coo))
+    @test occursin("DOFData",string(GT.expression(first(GT.capture(GT.parametrize(coo_term))))))
     @test !occursin("eltype(alloc)",string(vector_expr))
     @test eltype(b) === Float32
     @test sum(b) ≈ 2prod((2,1))

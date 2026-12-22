@@ -536,10 +536,14 @@ function assemble_vector(f,::Type{T},space;
         nothing
     end
     # One kernel per contribution, sharing a single fused initialization.
-    prepares = generate_assemble_vectors(execution,contributions,space,map(_->host_alloc,contributions);
+    # Each kernel scatters with the prepared positions of its domain.
+    domain_ids = ntuple(identity,length(contributions))
+    prototypes = map(i -> vector_assembly_contribution_allocation(host_alloc,i),domain_ids)
+    prepares = generate_assemble_vectors(execution,contributions,space,prototypes;
         parameters,optimize_options)
-    loops = map(prepares,contributions) do prepare,contribution
-        runner = assembly_runner(execution,prepare,alloc,num_faces(GT.domain(contribution)))
+    loops = map(prepares,contributions,domain_ids) do prepare,contribution,i
+        argument = vector_assembly_contribution_allocation(alloc,i)
+        runner = assembly_runner(execution,prepare,argument,num_faces(GT.domain(contribution)))
         run_assembly!(runner,parameters)
         runner
     end

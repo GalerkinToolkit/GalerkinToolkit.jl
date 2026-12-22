@@ -361,21 +361,16 @@ function generate_cuda_matrices(execution,contributions,trial_space,test_space,p
         GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
             optimize_options,allocation=prototype,workspace_backend=execution))
     end
-    # Bake each kernel's lookup index width before fusing the initialization.
-    function lower_piece(i,lowered)
-        storage = GT.element_csc_matrix_storage(prototypes[i].allocation)
-        positions = GT.element_csc_single_domain_cache(storage).positions
-        ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
-    end
-    generate_cuda_programs(execution,contributions,terms,parameters;lower_piece)
+    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
 end
 
 function generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
     check_cuda_domains(contributions,GT.fields(space))
     terms = map(contributions,prototypes) do contribution,prototype
-        GT.optimize(GT.write_assemble_vector(contribution,space;optimize_options,allocation=prototype))
+        GT.optimize(GT.write_assemble_vector(contribution,space;
+            optimize_options,allocation=prototype,workspace_backend=execution))
     end
-    generate_cuda_programs(execution,contributions,terms,parameters)
+    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
 end
 
 # Single- and multi-field spaces: the kernel loops over fields (pairs) like the CPU one.
@@ -391,7 +386,13 @@ function check_cuda_domains(contributions,fields)
     end
 end
 
-function generate_cuda_programs(execution,contributions,terms,parameters;lower_piece=(i,piece)->piece)
+function generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
+    # Bake each kernel's lookup index width before fusing the initialization.
+    function lower_piece(i,lowered)
+        storage = GT.element_csc_matrix_storage(prototypes[i].allocation)
+        positions = GT.element_csc_single_domain_cache(storage).positions
+        ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
+    end
     fused,values,active = GT.fused_assembly_expression(terms,map(GT.domain,contributions),parameters;
         workspaces=true,lowering_backend=execution,lower_piece)
     programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in contributions]

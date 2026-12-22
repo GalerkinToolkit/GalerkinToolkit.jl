@@ -28,6 +28,10 @@ end
         b,cache = GT.assemble_vector(l,Float64,V;execution=GT.CUDAExecution(),reuse=Val(true))
         @test b isa CuVector{Float64}
         @test Array(b) ≈ expected rtol=1e-12
+        # The kernel scatters through prepared positions instead of the DOF IDs.
+        positions = only(cache.alloc.allocation.domain_caches).positions
+        @test positions isa CuMatrix{Int32}
+        @test size(positions) == (GT.max_num_reference_dofs(V),GT.num_faces(omega))
         # The output is the storage of the cache; an update overwrites it.
         @test cache.alloc.allocation.vector === b
         fill!(b,NaN)

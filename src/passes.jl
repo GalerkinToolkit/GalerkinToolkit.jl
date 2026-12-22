@@ -2514,13 +2514,14 @@ end
 # =============================================================================
 
 # Select the coordinate gathering policy before optimizing the assembly loops.
-ast_prepare_jacobian_coordinates(ast,workspace_backend) = ast
+ast_prepare_element_coordinates(ast,workspace_backend) = ast
 
-ast_prepare_jacobian_coordinates(ast,::Union{SerialExecution,CPUThreadedExecution}) =
-    ast_gather_jacobian_coordinates(ast,Val(false))
+ast_prepare_element_coordinates(ast,::Union{SerialExecution,CPUThreadedExecution}) =
+    ast_gather_element_coordinates(ast,Val(false))
 
-# Expose coordinate gathering as a cell dependency shared across quadrature points.
-function ast_gather_jacobian_coordinates(ast,unroll_nodes)
+# Expose coordinate gathering as a cell dependency shared across quadrature points, by the
+# Jacobians and the physical points.
+function ast_gather_element_coordinates(ast,unroll_nodes)
     function visit(node)
         ast_is_leaf(node) && return node
         ast_head(node) === :quote && return node
@@ -2531,6 +2532,11 @@ function ast_gather_jacobian_coordinates(ast,unroll_nodes)
             gathered = ast_call(ast_leaf(gather_element_coordinates),nodes,coordinates)
             jacobian = GatheredJacobianSumCallable(ast_leaf_value(sum),unroll_nodes)
             return ast_call(ast_leaf(jacobian),gathered,gradients,point)
+        elseif ast_is_call(node) && length(children) == 5 &&
+                ast_leaf_value(first(children)) === :physical_point_value
+            _, coordinates, nodes, values, point = children
+            gathered = ast_call(ast_leaf(gather_element_coordinates),nodes,coordinates)
+            return ast_call(ast_leaf(gathered_point_value),gathered,values,point)
         end
         ast_replace_children(node,children...)
     end
