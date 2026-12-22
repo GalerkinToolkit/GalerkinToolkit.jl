@@ -161,6 +161,7 @@ struct VectorAllocation{A,B,C} <: AbstractType
 end
 
 Adapt.@adapt_structure MatrixAllocation
+Adapt.@adapt_structure VectorAllocation
 
 const AssemblyAllocation = Union{VectorAllocation,MatrixAllocation}
 
@@ -1627,9 +1628,12 @@ direct_vector_assembly() = DirectVectorAssembly()
 
 struct DirectVectorAssembly <: AbstractType end
 
-struct DirectVectorAllocation{T} <: AbstractType
-    vector::Vector{T}
+# A host vector, or its device copy (see prepare_vector_allocation).
+struct DirectVectorAllocation{V<:AbstractVector} <: AbstractType
+    vector::V
 end
+
+Adapt.@adapt_structure DirectVectorAllocation
 
 Base.eltype(alloc::DirectVectorAllocation) = eltype(alloc.vector)
 
@@ -1692,7 +1696,7 @@ function compress(alloc::DirectVectorAllocation;reuse=Val(false))
     val_parameter(reuse) ? (alloc.vector,nothing) : alloc.vector
 end
 
-function compress!(alloc::DirectVectorAllocation,b::Vector,cache)
+function compress!(alloc::DirectVectorAllocation,b::AbstractVector,cache)
     if b !== alloc.vector
         copyto!(b,alloc.vector)
     end

@@ -301,10 +301,20 @@ end
 
 function GT.generate_assemble_matrices(execution::GT.CUDAExecution,contributions,trial_space,test_space,
         prototypes;parameters=(),optimize_options=nothing)
-    prepared = GT.with_codegen_names() do
+    upload_cuda_programs(GT.with_codegen_names() do
         generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
             parameters,optimize_options)
-    end
+    end)
+end
+
+function GT.generate_assemble_vectors(execution::GT.CUDAExecution,contributions,space::GT.AbstractSpace,
+        prototypes;parameters=(),optimize_options=nothing)
+    upload_cuda_programs(GT.with_codegen_names() do
+        generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
+    end)
+end
+
+function upload_cuda_programs(prepared)
     devices = Adapt.adapt(SharedCuArrayAdaptor(),prepared)
     for device in devices
         isbitstype(typeof(CUDA.cudaconvert((device.kernel,device.data)))) || throw(ArgumentError(
@@ -343,19 +353,10 @@ function ast_cuda_contributions(node,index_type)
 end
 
 # Host-side programs (kernel and host data) of all contributions of a form, with
-# one fused initialization. Device upload happens in generate_assemble_matrices.
+# one fused initialization. Device upload happens in upload_cuda_programs.
 function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
-    # Single- and multi-field spaces: the kernel loops over field pairs like the CPU one.
-    # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
-    # per field, since fields may live on different domains: a field on lower-dimensional
-    # faces than the integration faces (e.g. a boundary multiplier) is inactive there.
-    field_dims = map(space->GT.num_dims(GT.domain(space)),(GT.fields(trial_space)...,GT.fields(test_space)...))
-    for contribution in contributions
-        d = GT.num_dims(GT.domain(contribution))
-        all(D -> D < d || d == D || d+1 == D,field_dims) ||
-            throw(ArgumentError("CUDA matrix generation supports volume, boundary and skeleton integrals"))
-    end
+    check_cuda_domains(contributions,(GT.fields(trial_space)...,GT.fields(test_space)...))
     terms = map(contributions,prototypes) do contribution,prototype
         GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
             optimize_options,allocation=prototype,workspace_backend=execution))
@@ -366,6 +367,31 @@ function generate_cuda_matrices(execution,contributions,trial_space,test_space,p
         positions = GT.element_csc_single_domain_cache(storage).positions
         ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
     end
+    generate_cuda_programs(execution,contributions,terms,parameters;lower_piece)
+end
+
+function generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
+    check_cuda_domains(contributions,GT.fields(space))
+    terms = map(contributions,prototypes) do contribution,prototype
+        GT.optimize(GT.write_assemble_vector(contribution,space;optimize_options,allocation=prototype))
+    end
+    generate_cuda_programs(execution,contributions,terms,parameters)
+end
+
+# Single- and multi-field spaces: the kernel loops over fields (pairs) like the CPU one.
+# Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
+# per field, since fields may live on different domains: a field on lower-dimensional
+# faces than the integration faces (e.g. a boundary multiplier) is inactive there.
+function check_cuda_domains(contributions,fields)
+    field_dims = map(space->GT.num_dims(GT.domain(space)),fields)
+    for contribution in contributions
+        d = GT.num_dims(GT.domain(contribution))
+        all(D -> D < d || d == D || d+1 == D,field_dims) ||
+            throw(ArgumentError("CUDA assembly supports volume, boundary and skeleton integrals"))
+    end
+end
+
+function generate_cuda_programs(execution,contributions,terms,parameters;lower_piece=(i,piece)->piece)
     fused,values,active = GT.fused_assembly_expression(terms,map(GT.domain,contributions),parameters;
         workspaces=true,lowering_backend=execution,lower_piece)
     programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in contributions]

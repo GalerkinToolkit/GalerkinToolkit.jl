@@ -203,9 +203,10 @@ assembly_uses_workers(::CPUThreadedExecution) = true
 """
     CUDAExecution(; threads=128, opt_level=3, fastmath=true)
 
-Single-GPU matrix assembly. Load CUDA; the matrix storage method must be
-`element_csc_assembly()` (the default). Prepared numeric inputs and matrix storage persist
-in the assembly cache. Each GPU thread constructs its own scratch space.
+Single-GPU matrix and vector assembly. Load CUDA; the storage methods must be
+`element_csc_assembly()` and `direct_vector_assembly()` (the defaults). Prepared numeric
+inputs and matrix/vector storage persist in the assembly cache. Each GPU thread constructs
+its own scratch space.
 
 The variational form is compiled automatically for the GPU. Geometry and reference
 tabulations are prepared on the host and uploaded once during assembly setup.
@@ -230,17 +231,19 @@ assembly_uses_workers(::CUDAExecution) = false
 assembly_fastmath(::AbstractAssemblyExecution) = true
 assembly_fastmath(execution::Union{SerialExecution,CPUThreadedExecution,CUDAExecution}) = execution.fastmath
 
-function validate_matrix_assembly(execution::AbstractAssemblyExecution)
-    throw(ArgumentError("No matrix assembly backend for $(typeof(execution)); load its extension"))
+# Hooks of an execution backend, for matrices and vectors.
+function validate_assembly(execution::AbstractAssemblyExecution)
+    throw(ArgumentError("No assembly backend for $(typeof(execution)); load its extension"))
 end
 
-validate_matrix_assembly(::Union{SerialExecution,CPUThreadedExecution}) = nothing
+validate_assembly(::Union{SerialExecution,CPUThreadedExecution}) = nothing
 
 prepare_matrix_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
+prepare_vector_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
 
-finish_matrix_assembly!(::AbstractAssemblyExecution) = nothing
-validate_matrix_parameters(::AbstractAssemblyExecution,parameters) = nothing
-validate_matrix_update(execution,parameters,cache) = validate_matrix_parameters(execution,parameters)
+finish_assembly!(::AbstractAssemblyExecution) = nothing
+validate_parameters(::AbstractAssemblyExecution,parameters) = nothing
+validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
 
 """
     AssemblyWorker(id, count, nelements, Val(distribution))
@@ -501,7 +504,8 @@ end
 Assemble a linear form. `execution` selects hardware execution and scheduling;
 `assembly_method.vector` independently selects the output storage/update method.
 Use `CPUThreadedExecution(workers=n, distribution=:contiguous)` for threaded
-direct-vector assembly. `reuse=Val(true)` returns an update cache.
+direct-vector assembly and `CUDAExecution()` for assembly into a `CuVector`.
+`reuse=Val(true)` returns an update cache.
 Set `fastmath=false` on the execution policy to disable Julia's `@fastmath`
 annotation on the generated assembly code.
 """
@@ -513,13 +517,16 @@ function assemble_vector(f,::Type{T},space;
     ) where T
 
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
+    validate_assembly(execution)
+    validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg = 1
     dv = form_argument_quantity(space,arg)
     integral = f(dv)
     contributions = GT.contributions(integral)
     domains = map(GT.domain,contributions)
-    alloc = allocate_vector(T,space,domains...;kwargs...)
+    host_alloc = allocate_vector(T,space,domains...;kwargs...)
+    alloc = prepare_vector_allocation(execution,host_alloc)
     if threaded && !is_direct_vector_allocation(alloc.allocation)
         throw(ArgumentError("threaded vector assembly requires direct_vector_assembly()"))
     end
@@ -529,7 +536,7 @@ function assemble_vector(f,::Type{T},space;
         nothing
     end
     # One kernel per contribution, sharing a single fused initialization.
-    prepares = generate_assemble_vectors(execution,contributions,space,map(_->alloc,contributions);
+    prepares = generate_assemble_vectors(execution,contributions,space,map(_->host_alloc,contributions);
         parameters,optimize_options)
     loops = map(prepares,contributions) do prepare,contribution
         runner = assembly_runner(execution,prepare,alloc,num_faces(GT.domain(contribution)))
@@ -537,7 +544,9 @@ function assemble_vector(f,::Type{T},space;
         runner
     end
     b, vector_cache = compress(alloc;reuse=Val(true))
-    cache = (;loops,alloc,vector_cache)
+    finish_assembly!(execution)
+    parameter_count = parameters isa Tuple ? length(parameters) : nothing
+    cache = (;loops,alloc,vector_cache,execution,parameter_count)
     if val_parameter(reuse)
         b, cache
     else
@@ -546,10 +555,12 @@ function assemble_vector(f,::Type{T},space;
 end
 
 function update_vector!(b,cache;parameters=())
-    (;loops,alloc,vector_cache) = cache
+    (;loops,alloc,vector_cache,execution) = cache
+    validate_update(execution,parameters,cache)
     reset!(alloc)
     run_assembly_loops!(loops,parameters)
     compress!(alloc,b,vector_cache)
+    finish_assembly!(execution)
     b
 end
 
@@ -624,8 +635,8 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     kwargs...
     ) where T
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
-    validate_matrix_assembly(execution)
-    validate_matrix_parameters(execution,parameters)
+    validate_assembly(execution)
+    validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg_test = 1
     arg_trial = 2
@@ -652,7 +663,7 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
         runner
     end
     b, matrix_cache = compress(alloc;reuse=Val(true))
-    finish_matrix_assembly!(execution)
+    finish_assembly!(execution)
     parameter_count = parameters isa Tuple ? length(parameters) : nothing
     cache = (;loops,alloc,matrix_cache,execution,parameter_count)
     if val_parameter(reuse)
@@ -664,11 +675,11 @@ end
 
 function update_matrix!(A,cache;parameters=())
     (;loops,alloc,matrix_cache,execution) = cache
-    validate_matrix_update(execution,parameters,cache)
+    validate_update(execution,parameters,cache)
     reset!(alloc)
     run_assembly_loops!(loops,parameters)
     compress!(alloc,A,matrix_cache)
-    finish_matrix_assembly!(execution)
+    finish_assembly!(execution)
     A
 end
 

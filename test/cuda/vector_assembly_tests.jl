@@ -1,0 +1,129 @@
+module CUDAVectorAssemblyTests
+
+using Test, CUDA, LinearAlgebra, SparseArrays, StaticArrays
+import ForwardDiff
+import GalerkinToolkit as GT
+
+CUDA.allowscalar(false)
+
+const ∇ = ForwardDiff.gradient
+
+# Sheared cells, so that the Jacobians are not diagonal.
+function sheared_mesh(dim,n,simplexify)
+    mesh = GT.cartesian_mesh(ntuple(i->isodd(i) ? 0 : 1,2dim),ntuple(_->n,dim);simplexify)
+    GT.replace_node_coordinates(mesh,
+        [SVector{dim}(ntuple(i->1.2x[i]+0.1(sum(x)-x[i]),dim)) for x in GT.node_coordinates(mesh)])
+end
+
+@testset "Generated CUDA load vectors" begin
+    for (dim,simplexify) in ((1,false),(2,false),(2,true),(3,false),(3,true)), k in 1:3
+        omega = GT.interior(sheared_mesh(dim,3,simplexify))
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        # f is in V: the load vector is the mass matrix times its nodal values.
+        f = GT.analytical_field(x->1+2sum(x),omega)
+        M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+        expected = M*GT.free_values(GT.interpolate(f,V))
+        l = v -> GT.∫(x->f(x)*v(x),measure)
+        b,cache = GT.assemble_vector(l,Float64,V;execution=GT.CUDAExecution(),reuse=Val(true))
+        @test b isa CuVector{Float64}
+        @test Array(b) ≈ expected rtol=1e-12
+        # The output is the storage of the cache; an update overwrites it.
+        @test cache.alloc.allocation.vector === b
+        fill!(b,NaN)
+        @test GT.update_vector!(b,cache) === b
+        @test Array(b) ≈ expected rtol=1e-12
+        # Another output, on the device or on the host.
+        for other in (similar(b),zeros(length(b)))
+            @test GT.update_vector!(other,cache) === other
+            @test Array(other) ≈ expected rtol=1e-12
+        end
+    end
+end
+
+@testset "Generated CUDA load vectors with constants and parameters" begin
+    omega = GT.interior(sheared_mesh(3,3,false))
+    for k in 1:3
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+        ones_load = M*ones(size(M,2))
+        c,s = 2.0,1.25
+        # A constant load is tabulated once, a parameter at every update.
+        b,cache = GT.assemble_vector(v->GT.∫(x->c*v(x),measure),Float64,V;
+            execution=GT.CUDAExecution(),reuse=Val(true))
+        @test Array(b) ≈ c*ones_load rtol=1e-12
+        @test only(cache.loops).refresh === nothing
+        g = GT.analytical_field(x->3.0,omega)
+        b,cache = GT.assemble_vector(v->GT.∫(x->g(x)*v(x)+s*v(x),measure),Float64,V;
+            execution=GT.CUDAExecution(),parameters=(s,),reuse=Val(true))
+        @test Array(b) ≈ (3+s)*ones_load rtol=1e-12
+        for factor in (3.0,0.5)
+            @test GT.update_vector!(b,cache;parameters=(factor,)) === b
+            @test Array(b) ≈ (3+factor)*ones_load rtol=1e-12
+        end
+        @test_throws ArgumentError GT.update_vector!(b,cache;parameters=(1.0,2.0))
+        @test_throws ArgumentError GT.update_vector!(b,cache;parameters=([1.0],))
+    end
+    V = GT.lagrange_space(omega,1)
+    measure = GT.measure(omega,2)
+    l = v->GT.∫(x->v(x),measure)
+    expected = GT.assemble_vector(l,Float64,V)
+    for T in (Float32,ComplexF64)
+        b = GT.assemble_vector(l,T,V;execution=GT.CUDAExecution())
+        @test b isa CuVector{T}
+        @test Array(b) ≈ expected rtol=(T === Float32 ? 1e-5 : 1e-12)
+    end
+    coo = (;vector=GT.monolithic_assembly(GT.coo_assembly()))
+    @test_throws ArgumentError GT.assemble_vector(l,Float64,V;execution=GT.CUDAExecution(),assembly_method=coo)
+end
+
+@testset "CUDA load vectors over several domains" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(4,3);simplexify=false)
+    GT.group_faces(mesh,2)["subset"] = Int32[6,2,11]
+    GT.group_faces(mesh,2)["empty"] = Int32[]
+    omega,subset,empty = GT.interior(mesh),GT.interior(mesh;group_names=["subset"]),GT.interior(mesh;group_names=["empty"])
+    V = GT.lagrange_space(omega,2)
+    f = GT.analytical_field(x->1+x[1]*x[2],omega)
+    l = v -> GT.∫(x->f(x)*v(x),GT.measure(omega,4)) + GT.∫(x->2v(x),GT.measure(subset,4)) +
+        GT.∫(x->v(x),GT.measure(empty,2))
+    expected = GT.assemble_vector(l,Float64,V)
+    b,cache = GT.assemble_vector(l,Float64,V;execution=GT.CUDAExecution(),reuse=Val(true))
+    @test length(cache.loops) == 3
+    @test Array(b) ≈ expected rtol=1e-12
+    GT.update_vector!(b,cache)
+    @test Array(b) ≈ expected rtol=1e-12
+end
+
+# Poisson equation with strong Dirichlet conditions: A x = b - Ad xd.
+@testset "CUDA Poisson system with strong Dirichlet conditions" begin
+    for (dim,simplexify) in ((2,true),(3,false)), k in 1:3
+        mesh = sheared_mesh(dim,3,simplexify)
+        omega = GT.interior(mesh)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k;dirichlet_boundary=GT.boundary(mesh))
+        f = GT.analytical_field(x->sin(x[1])+sum(x),omega)
+        a = (u,v) -> GT.∫(x->∇(u,x)⋅∇(v,x),measure)
+        l = v -> GT.∫(x->f(x)*v(x),measure)
+        A,Ad,b = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,Float64,V,V)
+        execution = GT.CUDAExecution()
+        dA,dAd,db,cache = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,Float64,V,V;
+            execution,reuse=Val(true))
+        @test db isa CuVector{Float64}
+        @test length(db) == GT.num_free_dofs(V)
+        for _ in 1:2
+            @test SparseMatrixCSC(dA) ≈ A rtol=1e-11
+            @test SparseMatrixCSC(dAd) ≈ Ad rtol=1e-11
+            @test Array(db) ≈ b rtol=1e-11
+            fill!(db,NaN)
+            GT.update_matrix_and_vector_with_free_and_dirichlet_columns!(dA,dAd,db,cache)
+        end
+        # The rows of the Dirichlet DOFs.
+        bd = GT.assemble_vector(l,Float64,V;free_or_dirichlet=GT.DIRICHLET)
+        dbd = GT.assemble_vector(l,Float64,V;free_or_dirichlet=GT.DIRICHLET,execution)
+        @test length(dbd) == GT.num_dirichlet_dofs(V)
+        @test Array(dbd) ≈ bd rtol=1e-11
+    end
+end
+
+end # module

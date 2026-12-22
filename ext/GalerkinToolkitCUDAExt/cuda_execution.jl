@@ -22,10 +22,10 @@ CUDA.@device_override GT.ieee_sqrt(x::Float64) =
 CUDA.@device_override GT.ieee_sqrt(x::Float32) =
     ccall("llvm.nvvm.sqrt.rn.f",llvmcall,Float32,(Float32,),x)
 
-function GT.validate_matrix_assembly(execution::GT.CUDAExecution)
-    CUDA.functional(true) || throw(ArgumentError("CUDA matrix assembly requires a functional GPU"))
+function GT.validate_assembly(execution::GT.CUDAExecution)
+    CUDA.functional(true) || throw(ArgumentError("CUDA assembly requires a functional GPU"))
     hasfield(CUDACompilerBackend.CompilerConfig,:opt_level) || throw(ArgumentError(
-        "CUDA matrix assembly requires a GPUCompiler version with opt_level support"))
+        "CUDA assembly requires a GPUCompiler version with opt_level support"))
     limit = CUDA.attribute(CUDA.device(),CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
     execution.threads <= limit || throw(ArgumentError("threads exceeds the device's per-block limit"))
     nothing
@@ -37,6 +37,12 @@ function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
     # One thread per element reads entry e of its element: the entry-major layout keeps
     # consecutive elements of an entry contiguous, so a warp's position loads coalesce.
     Adapt.adapt(CuArray,GT.to_layout(allocation,GT.EntryMajorLayout()))
+end
+
+function GT.prepare_vector_allocation(::GT.CUDAExecution,allocation)
+    GT.is_direct_vector_allocation(allocation.allocation) || throw(ArgumentError(
+        "CUDA vector assembly currently requires direct_vector_assembly()"))
+    Adapt.adapt(CuArray,allocation)
 end
 
 struct CUDAAssemblyRunner{K,D,A,R}
@@ -70,10 +76,6 @@ function cuda_launch_parameters(runner::CUDAAssemblyRunner,parameters)
         foreach(copyto!,tables[],hosts)
     end
     (parameters...,tables[]...)
-end
-
-function GT.assembly_runner(::GT.CUDAExecution,prepare,argument,nelements)
-    throw(ArgumentError("CUDA vector assembly is not implemented"))
 end
 
 struct CUDAAssemblyElementRange{I<:Integer}
@@ -197,15 +199,15 @@ function cuda_local_memory_error(reason,per_thread,resident_threads;total,free)
     ArgumentError(message)
 end
 
-function GT.validate_matrix_parameters(::GT.CUDAExecution,parameters)
+function GT.validate_parameters(::GT.CUDAExecution,parameters)
     parameters isa Tuple || throw(ArgumentError("CUDA assembly parameters must be a tuple"))
     isbitstype(typeof(CUDA.cudaconvert(parameters))) || throw(ArgumentError(
         "CUDA assembly parameters must be scalars or explicitly adapted device-compatible data"))
     nothing
 end
 
-function GT.validate_matrix_update(execution::GT.CUDAExecution,parameters,cache)
-    GT.validate_matrix_parameters(execution,parameters)
+function GT.validate_update(execution::GT.CUDAExecution,parameters,cache)
+    GT.validate_parameters(execution,parameters)
     parameter_count = cache.parameter_count
     if length(parameters) != parameter_count
         throw(ArgumentError("CUDA assembly expects $parameter_count parameters, got $(length(parameters))"))
@@ -215,4 +217,4 @@ end
 
 # Reset, all contribution launches, and compression/copies use the calling task's
 # stream. Complete once at the public assembly/update boundary, not per domain.
-GT.finish_matrix_assembly!(::GT.CUDAExecution) = CUDA.synchronize(CUDA.stream())
+GT.finish_assembly!(::GT.CUDAExecution) = CUDA.synchronize(CUDA.stream())
