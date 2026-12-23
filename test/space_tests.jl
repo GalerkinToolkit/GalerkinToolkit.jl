@@ -259,9 +259,16 @@ GT.face_own_dof_permutations(fe,0)
 GT.face_own_dof_permutations(fe,1)
 GT.face_own_dof_permutations(fe,2)
 
-for major in (:component,:node)
+# Tensor-valued DOFs are component-major (the components of a node are consecutive); the
+# node-major numbering was never consistent with the shape functions and is rejected.
+@test_throws ArgumentError GT.lagrange_space(GT.unit_n_cube(Val(D)),order;tensor_size=Val((2,)),major=Val(:node))
+@test_throws ArgumentError GT.lagrange_space(GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2))),order;
+    tensor_size=Val((2,)),major=Val(:node))
+
+for major in (:component,)
 
     fe = GT.lagrange_space(GT.unit_n_cube(Val(D)),order;tensor_size=Val((2,)),major=Val(major))
+    @test GT.node_dofs(fe)[2] == [3,4]
 
     GT.face_nodes(fe,0)
     GT.face_nodes(fe,1)
@@ -618,5 +625,50 @@ end
     @test length(GT.free_dofs(GT.lagrange_space(Ωt,1;continuous=true))) == 27
     @test GT.continuous(GT.lagrange_space(Ωh,2;continuous=false)) == false
     @test_throws ArgumentError GT.lagrange_space(Ωh,1;continuous=:yes)
+end
+
+# Reference spaces whose nodes are all owned by the cell (order 0, :P on n-cubes): the
+# sub-faces own no DOFs but still need one (empty) permutation per vertex permutation, since
+# the DOF numbering looks them up on meshes with differently oriented faces.
+@testset "Permutations of faces without own DOFs" begin
+    for geo in (GT.unit_simplex(Val(2)),GT.unit_n_cube(Val(2)),GT.unit_simplex(Val(3)),GT.unit_n_cube(Val(3)))
+        for d in 0:GT.num_dims(geo)-1
+            num_permutations(fe) = map(length,GT.face_own_dof_permutations(fe,d))
+            conforming = num_permutations(GT.lagrange_space(geo,1))
+            @test num_permutations(GT.lagrange_space(geo,0)) == conforming
+            @test num_permutations(GT.lagrange_space(geo,0;tensor_size=Val((2,)))) == conforming
+        end
+    end
+    tets = GT.with_gmsh(;options=["General.Terminal"=>0]) do gmsh
+        gmsh.model.occ.addBox(0,0,0,1,1,1)
+        gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMin",1)
+        gmsh.option.setNumber("Mesh.SaveAll",1)
+        gmsh.model.mesh.generate(3)
+        GT.mesh_from_gmsh(gmsh)
+    end
+    assets = joinpath(@__DIR__,"..","assets")
+    hexes = GT.mesh_from_msh(joinpath(assets,"cube.msh"))
+    quads = GT.mesh_from_msh(joinpath(assets,"quad.msh"))
+    # The boundary triangles must see some edges reversed, or the checks below are void.
+    Γt = GT.boundary(tets)
+    face_edge_permutation = GT.face_permutation_ids(GT.topology(tets),2,1)
+    @test maximum(face->maximum(face_edge_permutation[face]),GT.faces(Γt)) == 2
+    function each_dof_once(V)
+        face_dofs = GT.face_dofs(V)
+        sort(reduce(vcat,map(collect,face_dofs))) == GT.free_dofs(V)
+    end
+    for mesh in (tets,hexes,quads), domain in (GT.interior(mesh),GT.boundary(mesh))
+        V = GT.lagrange_space(domain,0;continuous=Val(false))
+        @test length(GT.free_dofs(V)) == GT.num_faces(domain)
+        @test each_dof_once(V)
+    end
+    for mesh in (hexes,quads)
+        Ωm = GT.interior(mesh)
+        V = GT.lagrange_space(Ωm,1;space_type=Val(:P),continuous=Val(false))
+        @test length(GT.free_dofs(V)) == (GT.num_dims(mesh)+1)*GT.num_faces(Ωm)
+        @test each_dof_once(V)
+    end
+    @test length(GT.free_dofs(GT.raviart_thomas_space(GT.interior(tets),0))) == GT.num_faces(tets,2)
 end
 end # module

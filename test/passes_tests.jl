@@ -103,6 +103,40 @@ end
     @test evaluate(tabulated) == evaluate(original)
 end
 
+@testset "Tabulated arrays cover all uses of a value" begin
+    # `phi` has a use in the table of products, in the same point loop (one point is
+    # enough), and one in the element loop (all points are needed), in either order.
+    f = (i,point) -> Float64(i+10point)
+    table = :(products = phi*psi)
+    element = :(scaled = weight*phi)
+    for uses in ((element,table),(table,element))
+        original = Base.remove_linenums!(quote
+            result = zeros(2,2,2)
+            for face in 1:2
+                for point in 1:3
+                    weight = $f(face,point)
+                    for j in 1:2
+                        psi = $f(j,point)
+                        for i in 1:2
+                            phi = $f(i,point)
+                            $(first(uses))
+                            $(last(uses))
+                            result[i,j,face] += scaled + products
+                        end
+                    end
+                end
+            end
+            result
+        end)
+        buffers = Dict()
+        tabulated,_ = GT.ast_tabulate(original;tabulated_buffers=buffers)
+        @test buffers[:phi] == (:i,:point)
+        @test buffers[:products] == (:i,:j,:point)
+        evaluate = code -> Base.invokelatest(Core.eval(GT,:(() -> $code)))
+        @test evaluate(tabulated) == evaluate(original)
+    end
+end
+
 @testset "Forward tabulated copies exposed by array CSE" begin
     original = Base.remove_linenums!(quote
         cache = alloc_zeros("cache",Float64,3)
@@ -616,6 +650,72 @@ end
     Base.invokelatest(updated,output)
     @test output == [3,6]
     @test buffer[3] == 17
+end
+
+@testset "Element-independent tables are filled in the initialization" begin
+    fixed_calls,refresh_calls = Ref(0),Ref(0)
+    fixed = x -> (fixed_calls[] += 1; 2x)
+    dynamic = (x,s) -> (refresh_calls[] += 1; x*s)
+    expr = :((input,) -> ((scale,) -> (output -> begin
+        T = Float64
+        table = alloc_zeros("table",T,2,3)
+        row = alloc_zeros("row",T,3)
+        scaled = alloc_zeros("scaled",typeof(scale),3)
+        for j in 1:3
+            row[j] = ($fixed)(input[j])
+            for i in 1:2
+                table[i,j] = row[j]*i
+            end
+        end
+        for j in 1:3
+            scaled[j] = ($dynamic)(input[j],scale)
+        end
+        for k in 1:3
+            output[k] = table[2,k]+scaled[k]
+        end
+        nothing
+    end)))
+    staged = GT.ast_initialization_code_motion(expr)
+    params = GT.evaluate(staged,([1.0,2.0,3.0],))
+    @test fixed_calls[] == 3
+    @test refresh_calls[] == 0
+    kernel = Base.invokelatest(params,2.0)
+    @test refresh_calls[] == 3
+    output = zeros(3)
+    for _ in 1:2
+        Base.invokelatest(kernel,output)
+        @test output == [6,12,18]
+    end
+    @test (fixed_calls[],refresh_calls[]) == (3,3)
+    # The parameter table keeps its storage; its type is fixed by the first refresh.
+    updated = Base.invokelatest(params,3.0)
+    @test refresh_calls[] == 6
+    @test getfield(updated,:table) === getfield(kernel,:table)
+    @test getfield(updated,:scaled) === getfield(kernel,:scaled)
+    Base.invokelatest(updated,output)
+    @test output == [7,14,21]
+    @test_throws TypeError Base.invokelatest(params,1.0f0)
+    @test fixed_calls[] == 3
+
+    # Loops that read element data, or whose arrays are used otherwise later on,
+    # stay in the kernel.
+    kept_calls = Ref(0)
+    kept = x -> (kept_calls[] += 1; x)
+    for body in (
+            :(for j in 1:2; buffer[j] = ($kept)(output[j]); end),
+            :(for j in 1:2; buffer[j] = ($kept)(input[j]); end; buffer[1] = 0.0),
+            :(for j in 1:2; buffer[j] = ($kept)(input[j]); end; fill!(buffer,1.0)))
+        expr = :((input,) -> (() -> (output -> begin
+            buffer = alloc_zeros("buffer",Float64,2)
+            $body
+            output[1] = buffer[2]
+        end)))
+        kept_calls[] = 0
+        kernel = Base.invokelatest(GT.evaluate(GT.ast_initialization_code_motion(expr),([1.0,2.0],)))
+        @test kept_calls[] == 0
+        Base.invokelatest(kernel,[3.0,4.0])
+        @test kept_calls[] == 2
+    end
 end
 
 @testset "Assembly initialization guards" begin

@@ -203,9 +203,10 @@ assembly_uses_workers(::CPUThreadedExecution) = true
 """
     CUDAExecution(; threads=128, opt_level=3, fastmath=true)
 
-Single-GPU matrix assembly. Load CUDA; the matrix storage method must be
-`element_csc_assembly()` (the default). Prepared numeric inputs and matrix storage persist
-in the assembly cache. Each GPU thread constructs its own scratch space.
+Single-GPU matrix and vector assembly. Load CUDA; the storage methods must be
+`element_csc_assembly()` and `direct_vector_assembly()` (the defaults). Prepared numeric
+inputs and matrix/vector storage persist in the assembly cache. Each GPU thread constructs
+its own scratch space.
 
 The variational form is compiled automatically for the GPU. Geometry and reference
 tabulations are prepared on the host and uploaded once during assembly setup.
@@ -230,17 +231,22 @@ assembly_uses_workers(::CUDAExecution) = false
 assembly_fastmath(::AbstractAssemblyExecution) = true
 assembly_fastmath(execution::Union{SerialExecution,CPUThreadedExecution,CUDAExecution}) = execution.fastmath
 
-function validate_matrix_assembly(execution::AbstractAssemblyExecution)
-    throw(ArgumentError("No matrix assembly backend for $(typeof(execution)); load its extension"))
+# Hooks of an execution backend, for matrices and vectors.
+function validate_assembly(execution::AbstractAssemblyExecution)
+    throw(ArgumentError("No assembly backend for $(typeof(execution)); load its extension"))
 end
 
-validate_matrix_assembly(::Union{SerialExecution,CPUThreadedExecution}) = nothing
+validate_assembly(::Union{SerialExecution,CPUThreadedExecution}) = nothing
 
 prepare_matrix_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
+prepare_vector_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
 
-finish_matrix_assembly!(::AbstractAssemblyExecution) = nothing
-validate_matrix_parameters(::AbstractAssemblyExecution,parameters) = nothing
-validate_matrix_update(execution,parameters,cache) = validate_matrix_parameters(execution,parameters)
+# A host vector as an array that the matrices of the backend can be multiplied with.
+backend_vector(::AbstractAssemblyExecution,x) = x
+
+finish_assembly!(::AbstractAssemblyExecution) = nothing
+validate_parameters(::AbstractAssemblyExecution,parameters) = nothing
+validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
 
 """
     AssemblyWorker(id, count, nelements, Val(distribution))
@@ -285,40 +291,11 @@ function (runner::AssemblyRunner)(parameters::P) where P
     nothing
 end
 
-# The generated kernel closes over shared inputs. Only marked allocation sites
-# belong to its workspace; the factory reuses those arrays between updates.
+# The generated kernel closes over shared inputs. The buffers of the marked
+# allocation sites are private to a worker: `workspace_factory()` allocates them.
 struct PreparedElementAssembly{K,F}
     kernel::K
     workspace_factory::F
-end
-
-@inline reuse_assembly_buffer(::Nothing,slot,allocator,args...) = allocator(args...)
-
-@inline function reuse_assembly_buffer(previous::Tuple,slot,allocator,args...)
-    slot > length(previous) && return allocator(args...)
-    reuse_assembly_buffer(previous[slot],allocator,args...)
-end
-
-@inline function reuse_assembly_buffer(buffer,::typeof(zeros),::Type{T},dims::Integer...) where T
-    eltype(buffer) === T && size(buffer) == dims ? buffer : zeros(T,dims...)
-end
-
-@inline reuse_assembly_buffer(buffer,allocator,args...) = allocator(args...)
-@inline reuse_assembly_workspace(previous,current) = current
-@inline reuse_assembly_workspace(previous::Tuple,current::Tuple) = previous === current ? previous : current
-
-mutable struct AssemblyWorkerBatch{K,F,A}
-    kernel::K
-    factory::F
-    argument::A
-end
-
-mutable struct AssemblyWorkerRecord{B,C}
-    batch::B
-    worker::C
-    # Host-side state can change type with the parameters. The worker enters
-    # a function barrier before preparing scratch and running the kernel.
-    workspace::Any
 end
 
 mutable struct ThreadedAssemblyRunner{F,A,E}
@@ -327,112 +304,61 @@ mutable struct ThreadedAssemblyRunner{F,A,E}
     execution::E
     nelements::Int
     nworkers::Int
-    # Parameter updates can change scratch types. A function barrier keeps this
-    # host-side state out of the specialized element kernel.
+    # One workspace per worker, allocated at the first run and kept for all updates:
+    # nothing, or a Vector with the concrete workspace type.
     workspaces::Any
-    worker_records::Any
     tasks::Vector{Task}
 end
 
 function ThreadedAssemblyRunner(prepare,argument,nelements,execution::CPUThreadedExecution)
     nworkers = min(nelements,execution.workers)
     ThreadedAssemblyRunner(prepare,argument,execution,Int(nelements),nworkers,
-        nothing,nothing,Vector{Task}(undef,nworkers))
+        nothing,Vector{Task}(undef,nworkers))
 end
 
 assembly_runner(::SerialExecution,prepare,argument,nelements) = AssemblyRunner(prepare,argument)
 assembly_runner(execution::CPUThreadedExecution,prepare,argument,nelements) =
     ThreadedAssemblyRunner(prepare,argument,nelements,execution)
 
-@inline previous_assembly_workspace(::Nothing,id) = nothing
-@inline previous_assembly_workspace(workspaces,id) = workspaces[id]
-
-@inline assembly_workspace_pool(previous::Vector{W},workspace::W,n) where W = previous
-@inline assembly_workspace_pool(previous,workspace::W,n) where W = Vector{W}(undef,n)
-
-function collect_assembly_workspaces(previous,first_workspace::W,records) where W
-    workspaces = assembly_workspace_pool(previous,first_workspace,length(records))
-    workspaces[1] = first_workspace
-    for id in 2:length(records)
-        workspaces[id] = records[id].workspace::W
-    end
-    workspaces
-end
-
-function collect_assembly_workspaces(previous::Vector{W},records) where W
-    first_workspace = first(records).workspace
-    first_workspace isa W || return collect_assembly_workspaces(previous,first_workspace,records)
-    for id in eachindex(records)
-        previous[id] = records[id].workspace::W
-    end
-    previous
-end
-
-collect_assembly_workspaces(previous,records) =
-    collect_assembly_workspaces(previous,first(records).workspace,records)
-
-@inline function assembly_worker_records(records,kernel::K,factory::F,argument::A,previous,
-        ::CPUThreadedExecution{D},nelements,nworkers) where {K,F,A,D}
-    B = AssemblyWorkerBatch{K,F,A}
-    R = AssemblyWorkerRecord{B,AssemblyWorker{D,Int}}
-    if records isa Vector{R}
-        batch = first(records).batch
-        batch.kernel = kernel
-        batch.factory = factory
-        batch.argument = argument
-        return records
-    end
-    batch = AssemblyWorkerBatch(kernel,factory,argument)
-    [AssemblyWorkerRecord(batch,AssemblyWorker(id,nworkers,nelements,Val(D)),
-        previous_assembly_workspace(previous,id)) for id in 1:nworkers]
-end
-
-function run_element_worker!(record::AssemblyWorkerRecord)
-    run_element_worker!(record,record.workspace)
-end
-
-function run_element_worker!(record::AssemblyWorkerRecord,previous)
-    batch = record.batch
-    workspace = batch.factory(previous)
-    batch.kernel(batch.argument,workspace,record.worker)
-    workspace === previous || (record.workspace = workspace)
-    nothing
-end
-
-function run_element_workers!(records,tasks)
-    @sync for id in eachindex(records)
-        record = records[id]
-        tasks[id] = Threads.@spawn run_element_worker!($record)
-    end
-    nothing
-end
-
 function (runner::ThreadedAssemblyRunner)(parameters::P) where P
     runner.nworkers == 0 && return nothing
-    runner.workspaces = prepare_element_ranges!(runner,parameters,runner.workspaces)
+    if runner.workspaces === nothing
+        workspaces = Vector{Any}(undef,runner.nworkers)
+        run_element_workers!(runner,parameters,workspaces)
+        runner.workspaces = map(identity,workspaces) # concrete element type
+    else
+        run_element_workers!(runner,parameters,runner.workspaces)
+    end
     nothing
 end
 
-function prepare_element_ranges!(runner::ThreadedAssemblyRunner,parameters::P,previous) where P
-    # Specialize on the cached record type before refreshing shared closures.
-    prepare_element_ranges!(runner,parameters,previous,runner.worker_records)
+# Function barrier: specialized on the workspace type.
+function run_element_workers!(runner::ThreadedAssemblyRunner{F,A,CPUThreadedExecution{D}},
+        parameters::P,workspaces) where {F,A,D,P}
+    (;argument,nelements,nworkers,tasks) = runner
+    prepared = runner.prepare(parameters...)
+    if nworkers == 1
+        run_element_worker!(prepared,argument,workspaces,AssemblyWorker(1,1,nelements,Val(D)))
+        return nothing
+    end
+    @sync for id in 1:nworkers
+        worker = AssemblyWorker(id,nworkers,nelements,Val(D))
+        tasks[id] = Threads.@spawn run_element_worker!(prepared,argument,workspaces,worker)
+    end
+    nothing
 end
 
-function prepare_element_ranges!(runner::ThreadedAssemblyRunner{F,A,CPUThreadedExecution{D}},
-        parameters::P,previous,records) where {F,A,D,P}
-    prepared = runner.prepare(parameters...)
-    if runner.nworkers == 1
-        workspace = prepared.workspace_factory(previous_assembly_workspace(previous,1))
-        prepared.kernel(runner.argument,workspace,AssemblyWorker(1,1,runner.nelements,Val(D)))
-        workspaces = assembly_workspace_pool(previous,workspace,1)
-        workspaces[1] = workspace
-        return workspaces
-    end
-    records = assembly_worker_records(records,prepared.kernel,prepared.workspace_factory,
-        runner.argument,previous,runner.execution,runner.nelements,runner.nworkers)
-    runner.worker_records = records
-    run_element_workers!(records,runner.tasks)
-    collect_assembly_workspaces(previous,records)
+# First run: each worker allocates its workspace in its own task.
+function run_element_worker!(prepared,argument,workspaces::Vector{Any},worker)
+    workspace = prepared.workspace_factory()
+    workspaces[worker.id] = workspace
+    prepared.kernel(argument,workspace,worker)
+    nothing
+end
+
+function run_element_worker!(prepared,argument,workspaces,worker)
+    prepared.kernel(argument,workspaces[worker.id],worker)
+    nothing
 end
 
 # Store scalar results instead of boxing them on return from invokelatest.
@@ -581,7 +507,8 @@ end
 Assemble a linear form. `execution` selects hardware execution and scheduling;
 `assembly_method.vector` independently selects the output storage/update method.
 Use `CPUThreadedExecution(workers=n, distribution=:contiguous)` for threaded
-direct-vector assembly. `reuse=Val(true)` returns an update cache.
+direct-vector assembly and `CUDAExecution()` for assembly into a `CuVector`.
+`reuse=Val(true)` returns an update cache.
 Set `fastmath=false` on the execution policy to disable Julia's `@fastmath`
 annotation on the generated assembly code.
 """
@@ -593,13 +520,16 @@ function assemble_vector(f,::Type{T},space;
     ) where T
 
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
+    validate_assembly(execution)
+    validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg = 1
     dv = form_argument_quantity(space,arg)
     integral = f(dv)
     contributions = GT.contributions(integral)
     domains = map(GT.domain,contributions)
-    alloc = allocate_vector(T,space,domains...;kwargs...)
+    host_alloc = allocate_vector(T,space,domains...;kwargs...)
+    alloc = prepare_vector_allocation(execution,host_alloc)
     if threaded && !is_direct_vector_allocation(alloc.allocation)
         throw(ArgumentError("threaded vector assembly requires direct_vector_assembly()"))
     end
@@ -609,15 +539,21 @@ function assemble_vector(f,::Type{T},space;
         nothing
     end
     # One kernel per contribution, sharing a single fused initialization.
-    prepares = generate_assemble_vectors(execution,contributions,space,map(_->alloc,contributions);
+    # Each kernel scatters with the prepared positions of its domain.
+    domain_ids = ntuple(identity,length(contributions))
+    prototypes = map(i -> vector_assembly_contribution_allocation(host_alloc,i),domain_ids)
+    prepares = generate_assemble_vectors(execution,contributions,space,prototypes;
         parameters,optimize_options)
-    loops = map(prepares,contributions) do prepare,contribution
-        runner = assembly_runner(execution,prepare,alloc,num_faces(GT.domain(contribution)))
+    loops = map(prepares,contributions,domain_ids) do prepare,contribution,i
+        argument = vector_assembly_contribution_allocation(alloc,i)
+        runner = assembly_runner(execution,prepare,argument,num_faces(GT.domain(contribution)))
         run_assembly!(runner,parameters)
         runner
     end
     b, vector_cache = compress(alloc;reuse=Val(true))
-    cache = (;loops,alloc,vector_cache)
+    finish_assembly!(execution)
+    parameter_count = parameters isa Tuple ? length(parameters) : nothing
+    cache = (;loops,alloc,vector_cache,execution,parameter_count)
     if val_parameter(reuse)
         b, cache
     else
@@ -626,10 +562,12 @@ function assemble_vector(f,::Type{T},space;
 end
 
 function update_vector!(b,cache;parameters=())
-    (;loops,alloc,vector_cache) = cache
+    (;loops,alloc,vector_cache,execution) = cache
+    validate_update(execution,parameters,cache)
     reset!(alloc)
     run_assembly_loops!(loops,parameters)
     compress!(alloc,b,vector_cache)
+    finish_assembly!(execution)
     b
 end
 
@@ -699,13 +637,27 @@ selected at assembly time.
 function assemble_matrix(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    kwargs...
+    ) where T
+    A,cache = assemble_allocated_matrix(allocate_matrix,f,T,trial_space,test_space;parameters,kwargs...)
+    if val_parameter(reuse)
+        A, cache
+    else
+        A
+    end
+end
+
+# `allocate` is allocate_matrix, or allocate_matrix_with_free_and_dirichlet_columns to fill
+# the pair (A,Ad) with the same kernels. Returns the matrix, or the pair, and the update cache.
+function assemble_allocated_matrix(allocate,f,::Type{T},trial_space,test_space;
+    parameters = (),
     execution::AbstractAssemblyExecution = SerialExecution(),
     optimize_options = nothing,
     kwargs...
     ) where T
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
-    validate_matrix_assembly(execution)
-    validate_matrix_parameters(execution,parameters)
+    validate_assembly(execution)
+    validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg_test = 1
     arg_trial = 2
@@ -714,9 +666,9 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     integral = f(du,dv)
     contributions = GT.contributions(integral)
     domains = map(GT.domain,contributions)
-    host_alloc = allocate_matrix(T,test_space,trial_space,domains...;kwargs...)
+    host_alloc = allocate(T,test_space,trial_space,domains...;kwargs...)
     alloc = prepare_matrix_allocation(execution,host_alloc)
-    if threaded && !is_element_csc_allocation(alloc.allocation)
+    if threaded && !is_element_csc_allocation(alloc)
         throw(ArgumentError("threaded matrix assembly requires element_csc_assembly()"))
     end
     domain_ids = ntuple(identity,length(contributions))
@@ -731,39 +683,42 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
         run_assembly!(runner,parameters)
         runner
     end
-    b, matrix_cache = compress(alloc;reuse=Val(true))
-    finish_matrix_assembly!(execution)
+    A, matrix_cache = compress(alloc;reuse=Val(true))
+    finish_assembly!(execution)
     parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    cache = (;loops,alloc,matrix_cache,execution,parameter_count)
-    if val_parameter(reuse)
-        b, cache
-    else
-        b
-    end
+    A, (;loops,alloc,matrix_cache,execution,parameter_count)
 end
 
 function update_matrix!(A,cache;parameters=())
     (;loops,alloc,matrix_cache,execution) = cache
-    validate_matrix_update(execution,parameters,cache)
+    validate_update(execution,parameters,cache)
     reset!(alloc)
     run_assembly_loops!(loops,parameters)
     compress!(alloc,A,matrix_cache)
-    finish_matrix_assembly!(execution)
+    finish_assembly!(execution)
     A
 end
 
+"""
+    assemble_matrix_with_free_and_dirichlet_columns(f, T, trial_space, test_space; kwargs...)
+
+Assemble `A` and `Ad`, the free and the Dirichlet columns of a bilinear form, e.g. to impose
+strong Dirichlet conditions: `A*x = b - Ad*xd`. Both are filled by the same kernels, at the
+cost of assembling `A` alone. `free_or_dirichlet` selects the rows of both matrices; the other
+keyword arguments are those of [`assemble_matrix`](@ref). `reuse=Val(true)` returns a cache
+for `update_matrix_with_free_and_dirichlet_columns!`.
+
+With `CUDAExecution()`, the values of `A` and `Ad` are views of one device array: do not
+resize `nonzeros(A)`.
+"""
 function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
     free_or_dirichlet = FREE, # Rows
     kwargs...
     ) where T
-    # We are doing two calls, this can be optimized
-    A,Acache = assemble_matrix(f,T,trial_space,test_space;
-        parameters,reuse=Val(true),free_or_dirichlet=(free_or_dirichlet,FREE),kwargs...)
-    Ad,Adcache = assemble_matrix(f,T,trial_space,test_space;
-        parameters,reuse=Val(true),free_or_dirichlet=(free_or_dirichlet,DIRICHLET),kwargs...)
-    cache = (Acache,Adcache)
+    (A,Ad),cache = assemble_allocated_matrix(allocate_matrix_with_free_and_dirichlet_columns,
+        f,T,trial_space,test_space;parameters,free_or_dirichlet,kwargs...)
     if val_parameter(reuse)
         A,Ad,cache
     else
@@ -771,11 +726,8 @@ function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space
     end
 end
 
-function update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache;parameters)
-    (Acache,Adcache) = cache
-    update_matrix!(A,Acache;parameters)
-    update_matrix!(Ad,Adcache;parameters)
-    A,Ad
+function update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache;parameters=())
+    update_matrix!((A,Ad),cache;parameters)
 end
 
 # 1 and 2 forms.
@@ -819,17 +771,19 @@ function assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,::Type{T
     end
 end
 
-function update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache;parameters)
+# Returns what assemble_matrix_and_vector_with_free_and_dirichlet_columns assembles.
+function update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache;parameters=())
     (;matrix_cache,vector_cache) = cache
     update_matrix_with_free_and_dirichlet_columns!(A,Ad,matrix_cache;parameters)
     update_vector!(b,vector_cache;parameters)
-    A,b
+    A,Ad,b
 end
 
 # Linear problems
 
 function PartitionedSolvers_linear_problem(uhd::DiscreteField,a,l,V=GT.space(uhd);
         assembly_method = (;),
+        execution::AbstractAssemblyExecution = SerialExecution(),
         kwargs...
     )
     U = GT.space(uhd)
@@ -837,8 +791,8 @@ function PartitionedSolvers_linear_problem(uhd::DiscreteField,a,l,V=GT.space(uhd
     method = vector_assembly_method(;assembly_method...)
     xd = vector_from_values(method,diri_vals)
     T = eltype(xd)
-    A,Ad,b = assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,T,U,V;assembly_method,kwargs...)
-    mul!(b,Ad,xd,-1,1)
+    A,Ad,b = assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,T,U,V;assembly_method,execution,kwargs...)
+    mul!(b,Ad,backend_vector(execution,xd),-1,1)
     x = similar(b,axes(A,2))
     fill!(x,zero(eltype(x)))
     PS.linear_problem(x,A,b)

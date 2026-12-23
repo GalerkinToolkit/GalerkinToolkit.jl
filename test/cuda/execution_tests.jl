@@ -269,6 +269,64 @@ end
     @test GT.update_matrix!(A,cache) === A
 end
 
+@testset "Generated CUDA element-independent tables" begin
+    # u*v tabulates the products of the shape functions per point, [dof,dof,point]: one
+    # table in device memory for all threads (2 MiB at Q3, which per thread did not launch).
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    one_field = GT.analytical_field(x -> 1.0,omega)
+    for k in (1,2,3)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        n = (k+1)^3
+        expected = GT.assemble_matrix((u,v)->GT.∫(x->one_field(x)*u(x)*v(x),measure),Float64,V,V)
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V;
+            execution=GT.CUDAExecution(),assembly_method,reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ expected
+        runner = only(cache.loops)
+        @test runner.refresh === nothing
+        k >= 2 && @test count(x -> x isa CuArray && length(x) == n^2*n,runner.data) == 1
+        @test GT.update_matrix!(A,cache) === A
+        @test SparseMatrixCSC(A) ≈ expected
+
+        # With a parameter, the table is filled on the host and copied at every launch.
+        scale = 1.25
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->scale*u(x)*v(x),measure),Float64,V,V;
+            execution=GT.CUDAExecution(),assembly_method,parameters=(scale,),reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ scale*expected
+        runner = only(cache.loops)
+        @test runner.refresh !== nothing
+        tables = runner.tables[]
+        @test all(x -> x isa CuArray,tables)
+        for factor in (3.0,0.5)
+            @test GT.update_matrix!(A,cache;parameters=(factor,)) === A
+            @test SparseMatrixCSC(A) ≈ factor*expected
+            @test runner.tables[] === tables
+        end
+    end
+end
+
+@testset "Generated CUDA convection-reaction matrix" begin
+    # The shape function values of v are used in the element loop (convection) and in the
+    # element-independent table (reaction). The reference is assembled term by term.
+    mesh = GT.cartesian_mesh((0,1,0,1,0,1),(3,3,3);simplexify=false)
+    omega = GT.interior(mesh)
+    velocity = GT.uniform_quantity(SVector(1.0,2.0,3.0))
+    s = 1.25
+    convection = (u,v,x)->dot(ForwardDiff.gradient(u,x),velocity)*v(x)
+    for k in (1,2,3)
+        measure = GT.measure(omega,2k)
+        V = GT.lagrange_space(omega,k)
+        C = GT.assemble_matrix((u,v)->GT.∫(x->convection(u,v,x),measure),Float64,V,V)
+        M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)*v(x),measure),Float64,V,V)
+        A,cache = GT.assemble_matrix((u,v)->GT.∫(x->convection(u,v,x)+s*u(x)*v(x),measure),
+            Float64,V,V;execution=GT.CUDAExecution(),assembly_method,parameters=(s,),reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ C+s*M rtol=2e-11
+        @test GT.update_matrix!(A,cache;parameters=(2.5,)) === A
+        @test SparseMatrixCSC(A) ≈ C+2.5*M rtol=2e-11
+    end
+end
+
 @testset "Generated CUDA coordinates and rectangular CG matrix" begin
     mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
     mesh = GT.replace_node_coordinates(mesh,
@@ -450,10 +508,39 @@ end
         @test GT.update_matrix!(A,cache;parameters=()) === A
         @test SparseMatrixCSC(A) ≈ expected rtol=1e-11 atol=1e-12
     end
+    # Rectangular: the momentum rows [A Bᵀ] (trial V×Q, test V), a block of the square matrix.
+    a,X = stokes(3,false,2;dirichlet=false)
+    V = GT.field(X,1)
+    measure = GT.measure(GT.domain(V),4)
+    ∇ = ForwardDiff.jacobian
+    a_rows = ((u,p),v) -> GT.∫(x->∇(v,x)⋅∇(u,x)-tr(∇(v,x))*p(x),measure)
+    full = GT.assemble_matrix(a,Float64,X,X)
+    nV = GT.num_free_dofs(V)
+    rows = GT.assemble_matrix(a_rows,Float64,X,V;execution=GT.CUDAExecution())
+    @test size(rows) == (nV,size(full,2))
+    @test SparseMatrixCSC(rows) ≈ full[1:nV,:] rtol=1e-11 atol=1e-12
+    # Launch failures, classified by the frame size and its reservation for all resident
+    # threads (73728: an A4000, 48 multiprocessors x 1536 threads, 16 GiB).
+    KiB,GiB = 1024,2^30
+    reason(error,per_thread) =
+        Ext.cuda_launch_failure_reason(error,per_thread,73728;total=16GiB,free=8GiB)
+    oom = CUDA.OutOfGPUMemoryError()
+    invalid = CUDA.CuError(CUDA.ERROR_INVALID_VALUE)
+    @test reason(invalid,600KiB) === :per_thread  # above the 512 KiB limit
+    @test reason(invalid,100KiB) === :other
+    @test reason(oom,315KiB) === :device_memory   # 22.1 GiB > 16 GiB (Q2 hexahedra, mass term)
+    @test reason(oom,150KiB) === :free_memory     # 10.5 GiB: fits the device, not the free memory
+    @test reason(oom,64KiB) === :other            # 4.5 GiB fits the free memory
+    @test reason(oom,0) === :other
+    @test reason(ErrorException("other"),600KiB) === :other
+    for r in (:per_thread,:device_memory,:free_memory)
+        error = Ext.cuda_local_memory_error(r,315KiB,73728;total=16GiB,free=8GiB)
+        @test error isa ArgumentError
+        @test occursin("thread-local memory",error.msg) && occursin("CPUThreadedExecution",error.msg)
+    end
+    @test occursin("22.1 GiB",Ext.cuda_local_memory_error(:device_memory,315KiB,73728;total=16GiB,free=8GiB).msg)
     kernel = @cuda launch=false cuda_noop_kernel()
-    error = Ext.cuda_local_memory_error(kernel)
-    @test error isa ArgumentError
-    @test occursin("thread-local memory",error.msg) && occursin("CPUThreadedExecution",error.msg)
+    @test Ext.cuda_launch_failure_reason(kernel,CUDA.OutOfGPUMemoryError()) === :other
 end
 
 # Dirichlet conditions by a Lagrange multiplier on the boundary (test/multiplier_tests.jl):

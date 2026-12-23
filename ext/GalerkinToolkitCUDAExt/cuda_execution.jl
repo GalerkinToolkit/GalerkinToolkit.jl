@@ -22,38 +22,88 @@ CUDA.@device_override GT.ieee_sqrt(x::Float64) =
 CUDA.@device_override GT.ieee_sqrt(x::Float32) =
     ccall("llvm.nvvm.sqrt.rn.f",llvmcall,Float32,(Float32,),x)
 
-function GT.validate_matrix_assembly(execution::GT.CUDAExecution)
-    CUDA.functional(true) || throw(ArgumentError("CUDA matrix assembly requires a functional GPU"))
+function GT.validate_assembly(execution::GT.CUDAExecution)
+    CUDA.functional(true) || throw(ArgumentError("CUDA assembly requires a functional GPU"))
     hasfield(CUDACompilerBackend.CompilerConfig,:opt_level) || throw(ArgumentError(
-        "CUDA matrix assembly requires a GPUCompiler version with opt_level support"))
+        "CUDA assembly requires a GPUCompiler version with opt_level support"))
     limit = CUDA.attribute(CUDA.device(),CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
     execution.threads <= limit || throw(ArgumentError("threads exceeds the device's per-block limit"))
     nothing
 end
 
-function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
-    GT.is_element_csc_allocation(allocation.allocation) || throw(ArgumentError(
+function check_cuda_matrix_allocation(allocation)
+    GT.is_element_csc_allocation(allocation) || throw(ArgumentError(
         "CUDA matrix assembly currently requires element_csc_assembly()"))
+end
+
+function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
+    check_cuda_matrix_allocation(allocation)
     # One thread per element reads entry e of its element: the entry-major layout keeps
     # consecutive elements of an entry contiguous, so a warp's position loads coalesce.
     Adapt.adapt(CuArray,GT.to_layout(allocation,GT.EntryMajorLayout()))
 end
 
-struct CUDAAssemblyRunner{K,D,A}
+# The values of A and Ad are two views of one device array, which the kernels index with the
+# positions of the tables. Selecting one of two arrays for each entry would cost 37 % for
+# Poisson Q1 on the A100 (3 % for Q2).
+function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation::GT.FreeAndDirichletAllocation)
+    check_cuda_matrix_allocation(allocation)
+    (;free,dirichlet,domain_allocations) = allocation
+    nfree,ndirichlet = map((free,dirichlet)) do malloc
+        length(GT.element_csc_matrix_storage(malloc.allocation).nzval)
+    end
+    values = CUDA.zeros(eltype(allocation),nfree+ndirichlet)
+    GT.FreeAndDirichletAllocation(
+        Adapt.adapt(CuArray,GT.with_element_csc_values(free,view(values,1:nfree))),
+        Adapt.adapt(CuArray,GT.with_element_csc_values(dirichlet,view(values,nfree+1:nfree+ndirichlet))),
+        map(domain_allocations) do argument
+            argument = GT.with_element_csc_values(argument,values)
+            Adapt.adapt(CuArray,GT.to_layout(argument,GT.EntryMajorLayout()))
+        end)
+end
+
+GT.backend_vector(::GT.CUDAExecution,x) = CuArray(x)
+
+function GT.prepare_vector_allocation(::GT.CUDAExecution,allocation)
+    GT.is_direct_vector_allocation(allocation.allocation) || throw(ArgumentError(
+        "CUDA vector assembly currently requires direct_vector_assembly()"))
+    # Unlike matrices, vectors keep the element-major position table: the scatter of Q2
+    # hexahedra then compiles with the element vector in registers (A100: 0.33 ms instead of
+    # 0.76 ms for 64^3 elements), and the layouts differ by at most 2 % at Q1 and Q3.
+    Adapt.adapt(CuArray,allocation)
+end
+
+struct CUDAAssemblyRunner{K,D,A,R}
     kernel::K
     data::D
     argument::A
     nelements::Int
     execution::GT.CUDAExecution
+    # Parameter-dependent tables: host refresh function (or nothing) and their
+    # device copies, allocated at the first launch.
+    refresh::R
+    tables::Base.RefValue{Any}
 end
 
 function GT.assembly_runner(execution::GT.CUDAExecution,prepared::CUDAAssemblyProgram,
         argument,nelements)
-    CUDAAssemblyRunner(prepared.kernel,prepared.data,argument,Int(nelements),execution)
+    CUDAAssemblyRunner(prepared.kernel,prepared.data,argument,Int(nelements),execution,
+        prepared.refresh,Base.RefValue{Any}(nothing))
 end
 
-function GT.assembly_runner(::GT.CUDAExecution,prepare,argument,nelements)
-    throw(ArgumentError("CUDA vector assembly is not implemented"))
+# Fill the parameter-dependent tables on the host and copy them to the device;
+# they follow the parameters in the launch argument. Copies are ordered after
+# the previous launches on the task's stream.
+function cuda_launch_parameters(runner::CUDAAssemblyRunner,parameters)
+    (;refresh,tables) = runner
+    refresh === nothing && return parameters
+    hosts = refresh(parameters...)
+    if tables[] === nothing
+        tables[] = map(CuArray,hosts)
+    else
+        foreach(copyto!,tables[],hosts)
+    end
+    (parameters...,tables[]...)
 end
 
 struct CUDAAssemblyElementRange{I<:Integer}
@@ -82,6 +132,10 @@ end
 
 function (runner::CUDAAssemblyRunner)(parameters::Tuple)
     runner.nelements == 0 && return nothing
+    launch_assembly_kernel(runner,cuda_launch_parameters(runner,parameters))
+end
+
+function launch_assembly_kernel(runner::CUDAAssemblyRunner,parameters::Tuple)
     threads = runner.execution.threads
     blocks = cld(runner.nelements,threads)
     # Keep even the final grid-stride increment representable in the index type.
@@ -90,36 +144,98 @@ function (runner::CUDAAssemblyRunner)(parameters::Tuple)
     nelements = index_type(runner.nelements)
     kernel = @cuda launch=false name=options cuda_assembly_kernel!(
         runner.kernel,runner.argument,runner.data,parameters,nelements)
+    launch() = kernel(runner.kernel,runner.argument,runner.data,parameters,nelements;threads,blocks)
     try
-        kernel(runner.kernel,runner.argument,runner.data,parameters,nelements;threads,blocks)
+        launch()
     catch error
-        error isa CUDA.OutOfGPUMemoryError || rethrow()
-        throw(cuda_local_memory_error(kernel))
+        reason = cuda_launch_failure_reason(kernel,error)
+        reason === :other && rethrow()
+        throw(cuda_local_memory_error(kernel,reason))
     end
     nothing
 end
 
-# One thread assembles one element, with its element matrices in thread-local memory.
-# The driver reserves that memory for every thread the GPU can keep resident, so the
-# launch fails for large element matrices (e.g. Stokes Q3-Q2 on hexahedra) even when
-# little device memory is in use.
-function cuda_local_memory_error(kernel)
-    local_bytes = CUDA.memory(kernel).local
-    ArgumentError("The generated CUDA assembly kernel needs $(cld(local_bytes,1024)) KiB of " *
-        "thread-local memory (element matrices and per-DOF workspaces of one element), more " *
-        "than the GPU can reserve for all its resident threads. Use lower polynomial orders " *
-        "or fewer fields, or assemble on the CPU (SerialExecution or CPUThreadedExecution).")
+# One thread assembles one element, with its element matrices and per-DOF workspaces in
+# thread-local memory (the kernel's stack frame). At launch, the driver reserves that memory
+# for every thread the GPU can keep resident (multiprocessors x resident threads per
+# multiprocessor), so large element matrices (e.g. Stokes Q3-Q2 on hexahedra) fail to launch
+# even when little device memory is in use. A frame above the per-thread limit fails with an
+# invalid value instead.
+const CUDA_MAX_LOCAL_BYTES_PER_THREAD = 512*1024
+
+function cuda_local_memory(kernel)
+    device = CUDA.device()
+    resident_threads = CUDA.attribute(device,CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)*
+        CUDA.attribute(device,CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
+    (;per_thread=Int(CUDA.memory(kernel).local),resident_threads)
 end
 
-function GT.validate_matrix_parameters(::GT.CUDAExecution,parameters)
+"""
+    cuda_launch_failure_reason(kernel, error)
+    cuda_launch_failure_reason(error, per_thread, resident_threads; total, free)
+
+Why a kernel launch failed: `:per_thread` (a frame above the per-thread limit of
+thread-local memory), `:device_memory` (its reservation for all resident threads exceeds the
+device memory), `:free_memory` (it exceeds the free device memory: other allocations are in
+the way), or `:other` (unrelated to thread-local memory). The reservation is an estimate.
+"""
+function cuda_launch_failure_reason(kernel,error)
+    error isa Union{CUDA.CuError,CUDA.OutOfGPUMemoryError} || return :other
+    (;per_thread,resident_threads) = cuda_local_memory(kernel)
+    cuda_launch_failure_reason(error,per_thread,resident_threads;
+        total=CUDA.total_memory(),free=CUDA.free_memory())
+end
+
+function cuda_launch_failure_reason(error,per_thread,resident_threads;total,free)
+    if error isa CUDA.CuError
+        error.code == CUDA.ERROR_INVALID_VALUE && per_thread > CUDA_MAX_LOCAL_BYTES_PER_THREAD ?
+            :per_thread : :other
+    elseif error isa CUDA.OutOfGPUMemoryError && per_thread > 0
+        reservation = per_thread*resident_threads
+        reservation > total ? :device_memory : reservation > free ? :free_memory : :other
+    else
+        :other
+    end
+end
+
+cuda_gib(bytes) = round(bytes/2^30;digits=1)
+
+function cuda_local_memory_error(kernel,reason)
+    (;per_thread,resident_threads) = cuda_local_memory(kernel)
+    cuda_local_memory_error(reason,per_thread,resident_threads;
+        total=CUDA.total_memory(),free=CUDA.free_memory())
+end
+
+function cuda_local_memory_error(reason,per_thread,resident_threads;total,free)
+    need = "The generated CUDA assembly kernel needs $(cld(per_thread,1024)) KiB of thread-local " *
+        "memory per thread (element matrices and per-DOF workspaces of one element)"
+    reservation = "the driver reserves it for all $resident_threads threads the GPU can keep " *
+        "resident: $(cuda_gib(per_thread*resident_threads)) GiB"
+    smaller = "Use lower polynomial orders or fewer fields, or assemble on the CPU " *
+        "(SerialExecution or CPUThreadedExecution)."
+    message = if reason === :per_thread
+        "$need, more than the $(CUDA_MAX_LOCAL_BYTES_PER_THREAD ÷ 1024) KiB a CUDA thread can have. $smaller"
+    elseif reason === :device_memory
+        "$need; $reservation, more than the $(cuda_gib(total)) GiB of the GPU. $smaller"
+    elseif reason === :free_memory
+        "$need; $reservation, but only $(cuda_gib(free)) of the $(cuda_gib(total)) GiB of the " *
+            "GPU are free (after releasing cached memory). Free GPU arrays that are no longer " *
+            "needed, or: $smaller"
+    else
+        throw(ArgumentError("unknown launch failure reason $(repr(reason))"))
+    end
+    ArgumentError(message)
+end
+
+function GT.validate_parameters(::GT.CUDAExecution,parameters)
     parameters isa Tuple || throw(ArgumentError("CUDA assembly parameters must be a tuple"))
     isbitstype(typeof(CUDA.cudaconvert(parameters))) || throw(ArgumentError(
         "CUDA assembly parameters must be scalars or explicitly adapted device-compatible data"))
     nothing
 end
 
-function GT.validate_matrix_update(execution::GT.CUDAExecution,parameters,cache)
-    GT.validate_matrix_parameters(execution,parameters)
+function GT.validate_update(execution::GT.CUDAExecution,parameters,cache)
+    GT.validate_parameters(execution,parameters)
     parameter_count = cache.parameter_count
     if length(parameters) != parameter_count
         throw(ArgumentError("CUDA assembly expects $parameter_count parameters, got $(length(parameters))"))
@@ -129,4 +245,4 @@ end
 
 # Reset, all contribution launches, and compression/copies use the calling task's
 # stream. Complete once at the public assembly/update boundary, not per domain.
-GT.finish_matrix_assembly!(::GT.CUDAExecution) = CUDA.synchronize(CUDA.stream())
+GT.finish_assembly!(::GT.CUDAExecution) = CUDA.synchronize(CUDA.stream())

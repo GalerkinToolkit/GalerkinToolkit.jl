@@ -898,6 +898,17 @@ function default_space_type(geom::UnitSimplex)
     :P
 end
 
+# The DOFs of a tensor-valued Lagrange space are numbered component-major: local DOF
+# (node-1)*C + component, nodes outer and components inner, the order of shape_functions and
+# dual_basis. major=Val(:node) (components outer) was only partly implemented (the DOF
+# numbering, not the basis) and assembled wrong matrices, so it is rejected.
+function check_lagrange_major(major)
+    val_parameter(major) === :component || throw(ArgumentError(
+        "major=Val($(repr(val_parameter(major)))) is not supported: Lagrange spaces number their DOFs with " *
+        "major=Val(:component) (the components of a node are consecutive)"))
+    major
+end
+
 function lagrange_face_space(
         domain,
         order_per_dir,
@@ -907,6 +918,7 @@ function lagrange_face_space(
         tensor_size,
         dirichlet_boundary,
     )
+    check_lagrange_major(major)
     space = LagrangeFaceSpace(
         domain,
         order_per_dir,
@@ -1124,17 +1136,14 @@ function dual_basis(fe::LagrangeFaceSpace)
     else
         tb = tensor_basis(fe)
         # TODO: ugly
-        if major(fe) === :component || major(fe) === :node
-            func_template = (a, b) -> f -> contraction(a, f(b))
-            proto = func_template(tb[1], node_coordinates_reffe[1])
-            dual_nested::Vector{Vector{typeof(proto)}} = map(node_coordinates_reffe) do x
-                temp::Vector{typeof(proto)} = map(tb) do e
-                    temp2::typeof(proto) = func_template(e, x)
-                    # f->contraction(e,f(x))
-                end
+        # Nodes outer, tensor components inner (component-major, see check_lagrange_major).
+        func_template = (a, b) -> f -> contraction(a, f(b))
+        proto = func_template(tb[1], node_coordinates_reffe[1])
+        dual_nested::Vector{Vector{typeof(proto)}} = map(node_coordinates_reffe) do x
+            temp::Vector{typeof(proto)} = map(tb) do e
+                temp2::typeof(proto) = func_template(e, x)
+                # f->contraction(e,f(x))
             end
-        else
-            error("Not Implemented")
         end
         return reduce(vcat,dual_nested)
     end
@@ -1242,7 +1251,6 @@ function shape_functions(fe::LagrangeFaceSpace)
     scalar = lagrange_scalar_shape_functions(fe)
     scalar === nothing && return invoke(shape_functions,Tuple{AbstractSpace},fe)
     tensor_size(fe) === :scalar && return scalar
-    major(fe) === :component || major(fe) === :node || error("Not Implemented")
     # Same order as dual_basis: nodes outer, tensor components inner. (A comprehension, not
     # reduce(vcat,...), whose element type is computed at run time.)
     tb = tensor_basis(fe)
@@ -1267,13 +1275,7 @@ function node_dofs(fe::LagrangeFaceSpace)
         init_tensor = SArray{Tuple{tensor_size(fe)...},Tv}
         node_to_ldofs = map(nodes) do node
             t = ntuple(Val(ndofs_per_node)) do li
-                if major(fe) === :component
-                    dof = (node-1)*ndofs_per_node + li
-                elseif major(fe) === :node
-                    dof = node + (li-1)*nnodes
-                else
-                    error("Not Implemented")
-                end
+                (node-1)*ndofs_per_node + li
             end
             init_tensor(t)
         end
@@ -1392,6 +1394,17 @@ function face_interior_nodes_from_mesh_face(fe,d)
     end
 end
 
+# Permutations for the d-faces of a reference geometry that own no nodes or DOFs: one empty
+# permutation per admissible vertex permutation of each face, because the DOF numbering
+# indexes this list with the ids of face_permutation_ids.
+function empty_face_permutations(geo,d)
+    geo_mesh = mesh(geo)
+    ftype_to_nperms = map(g->length(vertex_permutations(g)),reference_domains(geo_mesh,d))
+    map(face_reference_id(geo_mesh,d)) do ftype
+        [Int32[] for _ in 1:ftype_to_nperms[ftype]]
+    end
+end
+
 function face_interior_node_permutations(fe::LagrangeFaceSpace,d)
     if conforming(fe)
         face_interior_node_permutations_from_mesh_face(fe,d)
@@ -1400,7 +1413,7 @@ function face_interior_node_permutations(fe::LagrangeFaceSpace,d)
         if  d == D
             [[ collect(Int32,1:num_interior_nodes(fe)) ]]
         else
-            [[ Int32[] ] for _ in 1:num_faces(mesh(domain(fe)),d)]
+            empty_face_permutations(domain(fe),d)
         end
     end
 end
@@ -1502,22 +1515,10 @@ function face_dofs_from_nodes(fe::LagrangeFaceSpace,face_to_nodes)
         return face_to_nodes
     else
         node_to_dofs = node_dofs(fe)
-        lis = LinearIndices(tensor_size(fe))
         face_to_dofs = map(face_to_nodes) do nodes
-            if major(fe) === :component
-                nested = map(nodes) do node
-                    dofs = node_to_dofs[node]
-                    collect(dofs[:])
-                end
-            elseif major(fe) === :node
-                nested = map(lis[:]) do li
-                    map(nodes) do node
-                        dofs = node_to_dofs[node]
-                        dofs[li]
-                    end
-                end
-            else
-                error("Not Implemented")
+            nested = map(nodes) do node
+                dofs = node_to_dofs[node]
+                collect(dofs[:])
             end
             reduce(vcat,nested;init=Int32[])
         end
@@ -1536,7 +1537,6 @@ function face_own_dof_permutations(fe::LagrangeFaceSpace,d)
         nfaces = length(face_to_inodes)
         ndofs = num_dofs(fe)
         dof_to_idof = zeros(Tv,ndofs)
-        lis = LinearIndices(tensor_size(fe))
         r = map(1:nfaces) do face
             pindex_to_inodes = face_to_pindex_to_inodes[face]
             inode_to_node = face_to_inodes[face]
@@ -1544,29 +1544,14 @@ function face_own_dof_permutations(fe::LagrangeFaceSpace,d)
             fill!(dof_to_idof,Tv(0))
             dof_to_idof[idof_to_dof] = 1:length(idof_to_dof)
             map(pindex_to_inodes) do inodes
-                if major(fe) === :component
-                    nested = map(inodes) do inode
-                        node = inode_to_node[inode]
-                        dofs = node_to_dofs[node]
-                        map(dofs) do dof
-                            idof = dof_to_idof[dof]
-                            @assert idof != 0
-                            idof
-                        end
+                nested = map(inodes) do inode
+                    node = inode_to_node[inode]
+                    dofs = node_to_dofs[node]
+                    map(dofs) do dof
+                        idof = dof_to_idof[dof]
+                        @assert idof != 0
+                        idof
                     end
-                elseif major(fe) === :node
-                    nested = map(lis[:]) do li
-                        map(inodes) do inode
-                            node = inode_to_node[inode]
-                            dofs = node_to_dofs[node]
-                            dof = dofs[li]
-                            idof = dof_to_idof[dof]
-                            @assert idof != 0
-                            idof
-                        end
-                    end
-                else
-                    error("Not Implemented")
                 end
                 reduce(vcat,nested;init=Tv[])
             end
@@ -1759,6 +1744,7 @@ function lagrange_mesh_space(;
         tensor_size,
         workspace,
     )
+    check_lagrange_major(major)
     LagrangeMeshSpace(
         domain,
         order,
@@ -1867,15 +1853,13 @@ function reference_spaces(space::LagrangeMeshSpace)
     ctype_to_reffe
 end
 
-# Local DOF layout of a component-major tensor-valued Lagrange space: (number of components C,
-# number of nodes), with local DOF (node-1)*C + component (shape_functions: nodes outer,
-# components inner). Nothing for scalar and node-major spaces (assembled with one component
-# per node, the node being the local DOF) and for mesh spaces whose reference spaces differ
-# in layout.
+# Local DOF layout of a tensor-valued Lagrange space (component-major, see
+# check_lagrange_major): (number of components C, number of nodes), with local DOF
+# (node-1)*C + component (shape_functions: nodes outer, components inner). Nothing for scalar
+# spaces and for mesh spaces whose reference spaces differ in layout.
 function tensor_dof_layout(fe::LagrangeFaceSpace)
     s = tensor_size(fe)
     s === :scalar && return nothing
-    major(fe) === :component || return nothing
     (Int(prod(s)),Int(num_nodes(fe)))
 end
 
@@ -2411,7 +2395,7 @@ function face_own_dof_permutations(fe::RaviartThomasFaceSpace,d)
     elseif D-1 == d
         map(workspace->workspace.permutations,fe.workspace.face_workspace)
     else
-        [ [Int32[]] for _ in 1:num_faces(mesh(fe.domain),d)]
+        empty_face_permutations(fe.domain,d)
     end
 end
 

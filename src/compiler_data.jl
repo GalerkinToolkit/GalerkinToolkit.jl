@@ -827,6 +827,12 @@ function physical_point_value(node_x, nodes, reference_values, point)
     x
 end
 
+# The same from gathered coordinates, with literal node indices as the unrolled Jacobian.
+@inline @generated function gathered_point_value(coordinates::SVector{N},reference_values,point) where N
+    terms = map(lnode -> :(coordinates[$lnode]*reference_values[$lnode,point]),1:N)
+    :(@inbounds $(foldl((a,b) -> :($a+$b),terms)))
+end
+
 function physical_shape_function(s_ref, geometry_functions, node_x, nodes, xi0)
     function phi(xi)
         physical_map_value(xi, geometry_functions, node_x, nodes)

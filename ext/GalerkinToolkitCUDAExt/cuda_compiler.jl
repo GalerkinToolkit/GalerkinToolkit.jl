@@ -69,12 +69,19 @@ end
 end
 
 # Internal result of compilation, rather than a user-supplied kernel contract.
-struct CUDAAssemblyProgram{K,D}
+# `refresh` is nothing, or a host function of the parameters that fills the
+# parameter-dependent tables (host arrays) before each launch.
+struct CUDAAssemblyProgram{K,D,R}
     kernel::K
     data::D
+    refresh::R
 end
 
-Adapt.@adapt_structure CUDAAssemblyProgram
+CUDAAssemblyProgram(kernel,data) = CUDAAssemblyProgram(kernel,data,nothing)
+
+# The refresh function and the host data it reads stay on the host.
+Adapt.adapt_structure(to,program::CUDAAssemblyProgram) = CUDAAssemblyProgram(
+    Adapt.adapt(to,program.kernel),Adapt.adapt(to,program.data),program.refresh)
 
 struct CUDAType{T} end
 cuda_capture(::Type{T}) where T = CUDAType{T}()
@@ -84,7 +91,10 @@ cuda_capture(value) = value
 
 # Initialization placement has already identified invariant data, parameter
 # refresh, and private buffers. Host initialization produces explicit numeric
-# inputs; the generated device function owns all scratch and parameter refresh.
+# inputs; the generated device function owns all scratch and parameter refresh,
+# except element-independent tables (loops of the initialization, see
+# ast_initialization_code_motion): one copy in device memory for all threads,
+# filled on the host once, or at every launch if it depends on the parameters.
 function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kernel,
         setup,refresh,execution,buffer_names,scopes,guard,guard_node,guard_scope)
     private_names = Set{Symbol}()
@@ -95,9 +105,12 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
         GT.ast_head(node) === :quote && return false
         any(child -> uses_name(child,names),GT.ast_children(node))
     end
+    binding_of(statement) = GT.ast_is_definition(statement) ?
+        GT.ast_leaf_value(GT.ast_lhs(statement)) : nothing
+    value_of(statement) = GT.ast_is_definition(statement) ? GT.ast_rhs(statement) : statement
     for statement in setup
-        binding = GT.ast_is_definition(statement) ? GT.ast_leaf_value(GT.ast_lhs(statement)) : nothing
-        if binding in buffer_names || uses_name(GT.ast_rhs(statement),private_names)
+        binding = binding_of(statement)
+        if binding in buffer_names || uses_name(value_of(statement),private_names)
             push!(private_setup,statement)
             binding isa Symbol && push!(private_names,binding)
         else
@@ -129,9 +142,40 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
     end
     is_scratch(statement) = GT.ast_is_definition(statement) &&
         GT.ast_leaf_value(GT.ast_lhs(statement)) in buffer_names
+    # Tables: arrays written by the fill loops of the initialization.
+    function written!(names,node)
+        if (GT.ast_is_definition(node) || GT.ast_is_incremental(node)) && GT.ast_is_index(GT.ast_lhs(node))
+            push!(names,GT.ast_leaf_value(first(GT.ast_children(GT.ast_lhs(node)))))
+        elseif GT.ast_is_loop(node)
+            written!(names,GT.ast_loop_body(node))
+        elseif GT.ast_is_block(node)
+            foreach(child -> written!(names,child),GT.ast_children(node))
+        end
+        names
+    end
+    setup_tables,refresh_tables = Set{Symbol}(),Set{Symbol}()
+    foreach(s -> GT.ast_is_loop(s) && written!(setup_tables,s),shared_setup)
+    foreach(s -> GT.ast_is_loop(s) && written!(refresh_tables,s),refresh)
+    # Parameter-dependent tables are filled on the host: the fill loops and the
+    # refresh definitions they use (definitions may also stay on the device).
+    host_refresh = Any[]
+    refresh_required = Set{Symbol}()
+    for statement in reverse(refresh)
+        binding = binding_of(statement)
+        if GT.ast_is_loop(statement) || binding in refresh_required
+            pushfirst!(host_refresh,statement)
+            symbols!(refresh_required,value_of(statement))
+        end
+    end
+    device_refresh_statements = filter(refresh) do statement
+        !GT.ast_is_loop(statement) && !(binding_of(statement) in refresh_tables)
+    end
     # Prototype computations determine scratch element types on the CPU. Keep
     # their dependency chain there, even when it reads a reference-table entry.
+    # Host fill loops read their inputs on the host as well.
     host_required = Set{Symbol}()
+    foreach(s -> GT.ast_is_loop(s) && symbols!(host_required,s),shared_setup)
+    foreach(s -> symbols!(host_required,value_of(s)),host_refresh)
     for statement in private_setup
         is_scratch(statement) && symbols!(host_required,GT.ast_rhs(statement))
     end
@@ -141,12 +185,17 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
         foreach(dim -> symbols!(host_required,dim),dims)
     end
     for statement in reverse(shared_setup)
+        GT.ast_is_definition(statement) || continue
         binding = GT.ast_leaf_value(GT.ast_lhs(statement))
         binding in host_required && symbols!(host_required,GT.ast_rhs(statement))
     end
-    numeric_arrays,device_names = Set{Symbol}(),Set{Symbol}()
+    numeric_arrays,device_names = copy(setup_tables),Set{Symbol}()
     host_setup,device_reads = Any[],Any[]
     for statement in shared_setup
+        if !GT.ast_is_definition(statement)
+            push!(host_setup,statement)
+            continue
+        end
         binding = GT.ast_leaf_value(GT.ast_lhs(statement))
         rhs = GT.ast_rhs(statement)
         if GT.ast_is_call(rhs) && GT.ast_leaf_value(first(GT.ast_children(rhs))) in numeric_getters
@@ -178,21 +227,27 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
         GT.ast_definition(binding,GT.ast_call(GT.ast_leaf(constructor),element_type,shape))
     end
     device_setup = map(lower_scratch,private_setup)
-    device_refresh = map(lower_scratch,refresh)
+    device_refresh = map(lower_scratch,device_refresh_statements)
 
     argument_nodes(args) = GT.ast_leaf_value(args) isa Symbol ? (args,) : GT.ast_children(args)
     allocation,worker = GT.ast_children(first(GT.ast_children(kernel)))
     data,params = GT.ast_leaf(GT.codegen_name(:data)),GT.ast_leaf(GT.codegen_name(:parameters))
     parameter_args = first(GT.ast_children(parameters))
+    parameter_nodes = argument_nodes(parameter_args)
+    device_used = symbols!(Set{Symbol}(),GT.ast_block(Any[device_reads...,device_setup...,
+        device_refresh...,execution...]))
+    refresh_table_names = sort!(collect(intersect(refresh_tables,device_used)))
+    # Parameter-dependent tables follow the parameters in the launch argument.
     parameter_bindings = [GT.ast_definition(node,GT.ast_index(params,GT.ast_leaf(i)))
-        for (i,node) in enumerate(argument_nodes(parameter_args))]
+        for (i,node) in enumerate((parameter_nodes...,map(GT.ast_leaf,refresh_table_names)...))]
     device_body = GT.ast_block(Any[parameter_bindings...,device_reads...,device_setup...,
         device_refresh...,execution...,GT.ast_leaf(nothing)])
     # Only values actually used by numeric code enter the device argument. Mesh,
     # space, quadrature and other host-only intermediates remain in preparation.
     captured_args = first(GT.ast_children(captured))
     candidates = Any[argument_nodes(captured_args)...]
-    append!(candidates,[GT.ast_lhs(s) for s in vcat(shared_setup,host_descriptors) if GT.ast_is_definition(s)])
+    append!(candidates,[GT.ast_lhs(s) for s in vcat(shared_setup,host_descriptors) if
+        GT.ast_is_definition(s) && !(GT.ast_leaf_value(GT.ast_lhs(s)) in refresh_tables)])
     used = symbols!(Set{Symbol}(),device_body)
     inputs = unique(GT.ast_leaf_value,filter(node -> GT.ast_leaf_value(node) in used,candidates))
     # Fresh local names are essential: assigning an outer preparation binding
@@ -215,7 +270,13 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
         GT.ast_block(Any[input_bindings...,rename(device_body)]))
     captured_inputs = map(node -> GT.ast_call(GT.ast_leaf(cuda_capture),node),inputs)
     captured_data = GT.ast_expr(:tuple,captured_inputs...)
-    prepared = GT.ast_expr(:tuple,device_kernel,captured_data)
+    host_refresh_function = if isempty(refresh_table_names)
+        GT.ast_leaf(nothing)
+    else
+        tables = GT.ast_expr(:tuple,map(GT.ast_leaf,refresh_table_names)...)
+        GT.ast_replace_children(parameters,parameter_args,GT.ast_block(Any[host_refresh...,tables]))
+    end
+    prepared = GT.ast_expr(:tuple,device_kernel,captured_data,host_refresh_function)
     host_body = GT.ast_block(Any[shared_setup...,host_descriptors...,prepared])
     GT.ast_replace_children(captured,captured_args,host_body)
 end
@@ -240,13 +301,23 @@ end
 
 function GT.generate_assemble_matrices(execution::GT.CUDAExecution,contributions,trial_space,test_space,
         prototypes;parameters=(),optimize_options=nothing)
-    prepared = GT.with_codegen_names() do
+    upload_cuda_programs(GT.with_codegen_names() do
         generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
             parameters,optimize_options)
-    end
+    end)
+end
+
+function GT.generate_assemble_vectors(execution::GT.CUDAExecution,contributions,space::GT.AbstractSpace,
+        prototypes;parameters=(),optimize_options=nothing)
+    upload_cuda_programs(GT.with_codegen_names() do
+        generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
+    end)
+end
+
+function upload_cuda_programs(prepared)
     devices = Adapt.adapt(SharedCuArrayAdaptor(),prepared)
     for device in devices
-        isbitstype(typeof(CUDA.cudaconvert(device))) || throw(ArgumentError(
+        isbitstype(typeof(CUDA.cudaconvert((device.kernel,device.data)))) || throw(ArgumentError(
             "Generated CUDA kernel inputs must be device-compatible numeric data"))
     end
     devices
@@ -282,23 +353,40 @@ function ast_cuda_contributions(node,index_type)
 end
 
 # Host-side programs (kernel and host data) of all contributions of a form, with
-# one fused initialization. Device upload happens in generate_assemble_matrices.
+# one fused initialization. Device upload happens in upload_cuda_programs.
 function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
-    # Single- and multi-field spaces: the kernel loops over field pairs like the CPU one.
-    # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
-    # per field, since fields may live on different domains: a field on lower-dimensional
-    # faces than the integration faces (e.g. a boundary multiplier) is inactive there.
-    field_dims = map(space->GT.num_dims(GT.domain(space)),(GT.fields(trial_space)...,GT.fields(test_space)...))
-    for contribution in contributions
-        d = GT.num_dims(GT.domain(contribution))
-        all(D -> D < d || d == D || d+1 == D,field_dims) ||
-            throw(ArgumentError("CUDA matrix generation supports volume, boundary and skeleton integrals"))
-    end
+    check_cuda_domains(contributions,(GT.fields(trial_space)...,GT.fields(test_space)...))
     terms = map(contributions,prototypes) do contribution,prototype
         GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
             optimize_options,allocation=prototype,workspace_backend=execution))
     end
+    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
+end
+
+function generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
+    check_cuda_domains(contributions,GT.fields(space))
+    terms = map(contributions,prototypes) do contribution,prototype
+        GT.optimize(GT.write_assemble_vector(contribution,space;
+            optimize_options,allocation=prototype,workspace_backend=execution))
+    end
+    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
+end
+
+# Single- and multi-field spaces: the kernel loops over fields (pairs) like the CPU one.
+# Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
+# per field, since fields may live on different domains: a field on lower-dimensional
+# faces than the integration faces (e.g. a boundary multiplier) is inactive there.
+function check_cuda_domains(contributions,fields)
+    field_dims = map(space->GT.num_dims(GT.domain(space)),fields)
+    for contribution in contributions
+        d = GT.num_dims(GT.domain(contribution))
+        all(D -> D < d || d == D || d+1 == D,field_dims) ||
+            throw(ArgumentError("CUDA assembly supports volume, boundary and skeleton integrals"))
+    end
+end
+
+function generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
     # Bake each kernel's lookup index width before fusing the initialization.
     function lower_piece(i,lowered)
         storage = GT.element_csc_matrix_storage(prototypes[i].allocation)
@@ -309,8 +397,8 @@ function generate_cuda_matrices(execution,contributions,trial_space,test_space,p
         workspaces=true,lowering_backend=execution,lower_piece)
     programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in contributions]
     isempty(active) && return Tuple(programs)
-    for (i,(kernel,data)) in zip(active,GT.evaluate(fused,values,execution))
-        programs[i] = CUDAAssemblyProgram(kernel,data)
+    for (i,(kernel,data,refresh)) in zip(active,GT.evaluate(fused,values,execution))
+        programs[i] = CUDAAssemblyProgram(kernel,data,refresh)
     end
     Tuple(programs)
 end
