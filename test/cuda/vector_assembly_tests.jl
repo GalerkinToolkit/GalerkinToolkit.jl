@@ -122,12 +122,57 @@ end
             fill!(db,NaN)
             GT.update_matrix_and_vector_with_free_and_dirichlet_columns!(dA,dAd,db,cache)
         end
+        # One kernel fills both matrices, whose values are views of one array.
+        kernel = only(cache.matrix_cache.loops)
+        values = GT.element_csc_matrix_storage(kernel.argument.allocation).nzval
+        @test values isa CuVector{Float64} && length(values) == nnz(A)+nnz(Ad)
+        @test pointer(nonzeros(dA)) == pointer(values)
+        @test pointer(nonzeros(dAd)) == pointer(values,nnz(A)+1)
+        if k == 2 # The right-hand side b - Ad*xd is computed on the device.
+            uhd = GT.zero_dirichlet_field(Float64,V)
+            GT.interpolate_dirichlet!(f,uhd)
+            problem = GT.PartitionedSolvers_linear_problem(uhd,a,l;execution)
+            @test GT.PS.rhs(problem) isa CuVector{Float64} && GT.PS.solution(problem) isa CuVector{Float64}
+            @test Array(GT.PS.rhs(problem)) ≈ b-Ad*GT.dirichlet_values(uhd) rtol=1e-11
+            @test norm(Ad*GT.dirichlet_values(uhd)) > 1e-3*norm(b)
+            @test SparseMatrixCSC(GT.PS.matrix(problem)) ≈ A rtol=1e-11
+        end
         # The rows of the Dirichlet DOFs.
         bd = GT.assemble_vector(l,Float64,V;free_or_dirichlet=GT.DIRICHLET)
         dbd = GT.assemble_vector(l,Float64,V;free_or_dirichlet=GT.DIRICHLET,execution)
         @test length(dbd) == GT.num_dirichlet_dofs(V)
         @test Array(dbd) ≈ bd rtol=1e-11
     end
+end
+
+@testset "CUDA free and Dirichlet columns" begin
+    mesh = sheared_mesh(2,3,false)
+    GT.group_faces(mesh,2)["subset"] = Int32[6,2]
+    omega,gamma = GT.interior(mesh),GT.boundary(mesh)
+    measure,subset = GT.measure(omega,4),GT.measure(GT.interior(mesh;group_names=["subset"]),4)
+    jac = ForwardDiff.jacobian
+    U = GT.lagrange_space(omega,2;tensor_size=Val((2,)),dirichlet_boundary=gamma)
+    X = GT.cartesian_product(U,GT.lagrange_space(omega,1))
+    V = GT.lagrange_space(omega,2)
+    stokes((u,p),(v,q)) = GT.∫(x->jac(v,x)⋅jac(u,x)-tr(jac(v,x))*p(x)+2q(x)*tr(jac(u,x)),measure)
+    domains(u,v) = GT.∫(x->∇(u,x)⋅∇(v,x),measure) + GT.∫(x->u(x)*v(x),subset)
+    # Two fields, one without Dirichlet DOFs; several domains; no Dirichlet DOFs at all.
+    for (space,a) in ((X,stokes),(GT.lagrange_space(omega,2;dirichlet_boundary=gamma),domains),(V,domains))
+        A,Ad = GT.assemble_matrix_with_free_and_dirichlet_columns(a,Float64,space,space)
+        dA,dAd,cache = GT.assemble_matrix_with_free_and_dirichlet_columns(a,Float64,space,space;
+            execution=GT.CUDAExecution(),reuse=Val(true))
+        for _ in 1:2
+            @test size(dA) == size(A) && size(dAd) == size(Ad)
+            @test SparseMatrixCSC(dA) ≈ A rtol=1e-11
+            @test Array(nonzeros(dAd)) ≈ nonzeros(Ad) rtol=1e-11
+            fill!(nonzeros(dA),NaN)
+            fill!(nonzeros(dAd),NaN)
+            GT.update_matrix_with_free_and_dirichlet_columns!(dA,dAd,cache)
+        end
+    end
+    coo = (;matrix=GT.monolithic_assembly(GT.coo_assembly()))
+    @test_throws ArgumentError GT.assemble_matrix_with_free_and_dirichlet_columns(domains,Float64,V,V;
+        execution=GT.CUDAExecution(),assembly_method=coo)
 end
 
 end # module

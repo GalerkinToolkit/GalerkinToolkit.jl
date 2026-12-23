@@ -173,7 +173,7 @@ end
         # it must not affect the element allocator or trigger Step2 allocation.
         step1.cache_count[] = -1
         builder = monolithic ? GT.MonolithicAssemblyCounter(step1,([0],[0]),fill(true,1,1)) : step1
-        allocation = GT.element_csc_matrix_allocation(builder,1,1,(1,))
+        allocation = GT.element_csc_matrix_allocation(builder)
         storage = GT.element_csc_matrix_storage(allocation)
         @test storage isa GT.ElementCSCMatrixAllocation{T,Ti}
         @test index_arrays_have_type(storage,Ti)
@@ -183,7 +183,7 @@ end
         # The column pointers are converted to the index type after compaction (the symbolic
         # phase counts repeated entries in Int); the row indices are shared.
         @test storage.rowval === step1.rowval
-        @test isempty(only(storage.domain_caches).positions)
+        @test isempty(storage.domain_caches) # added by prepare_matrix_allocation
         @test plain_allocation_data(allocation)
         if monolithic
             @test allocation isa GT.MonolithicAssemblyAllocation
@@ -966,6 +966,93 @@ end
     X = GT.cartesian_product(vector_space(3),GT.lagrange_space(omega,2))
     @test element_scatters(stokes,X) == 3
     @test GT.assemble_matrix(stokes,Float64,X,X) ≈ GT.assemble_matrix(stokes,Float64,X,X;assembly_method=csc)
+end
+
+# A and Ad are filled by the same kernels. Two COO assemblies are the reference.
+@testset "Free and Dirichlet columns in one assembly" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(3,2);simplexify=false)
+    GT.group_interior_faces!(mesh;group_name="interior faces")
+    GT.group_faces(mesh,2)["some cells"] = Int32[5,2]
+    GT.group_faces(mesh,2)["no cells"] = Int32[]
+    omega,gamma = GT.interior(mesh),GT.boundary(mesh)
+    lambda = GT.skeleton(mesh;group_names=["interior faces"])
+    some,none = GT.interior(mesh;group_names=["some cells"]),GT.interior(mesh;group_names=["no cells"])
+    dO,dG,dL,dS,dN = map(domain->GT.measure(domain,4),(omega,gamma,lambda,some,none))
+    grad,jac = ForwardDiff.gradient,ForwardDiff.jacobian
+    scalar(k;kwargs...) = GT.lagrange_space(omega,k;kwargs...)
+    vector(k;kwargs...) = GT.lagrange_space(omega,k;tensor_size=Val((2,)),kwargs...)
+    clamped = (;dirichlet_boundary=gamma)
+    mixed(k) = GT.cartesian_product(vector(k;clamped...),scalar(k-1))
+    volume(u,v) = GT.∫(x->grad(u,x)⋅grad(v,x),dO)
+    stokes((u,p),(v,q)) = GT.∫(x->jac(v,x)⋅jac(u,x)-tr(jac(v,x))*p(x)+2q(x)*tr(jac(u,x)),dO)
+    mask = (;matrix=(;block_mask=Bool[true true;true false]))
+    coo = (;matrix=GT.monolithic_assembly(GT.coo_assembly()))
+    csc = (;matrix=GT.monolithic_assembly(GT.csc_assembly()))
+    threaded = (;execution=GT.CPUThreadedExecution(workers=2))
+    # Name, space, form, assembly options, and keyword arguments tested besides the default.
+    cases = [
+        ("volume, boundary and overlapping domains",scalar(1;clamped...),
+            (u,v)->volume(u,v)+GT.∫(x->2u(x)*v(x),dS)+GT.∫(x->u(x)*v(x),dN)+GT.∫(x->u(x)*v(x),dG),(;),
+            (threaded,(;assembly_method=coo),(;assembly_method=csc),(;free_or_dirichlet=GT.DIRICHLET))),
+        ("skeleton sides",scalar(1;clamped...),
+            (u,v)->volume(u,v)+GT.∫(x->(grad(u[1],x)-grad(u[2],x))⋅(grad(v[1],x)-2grad(v[2],x)),dL),(;),()),
+        ("vector-valued",vector(1;clamped...),(u,v)->GT.∫(x->jac(u,x)⋅jac(v,x)+tr(jac(u,x))*tr(jac(v,x)),dO),(;),(threaded,)),
+        ("one field without Dirichlet DOFs",mixed(2),stokes,(;),(threaded,(;assembly_method=coo))),
+        ("masked field pair",mixed(2),stokes,mask,()),
+        ("boundary multiplier",GT.cartesian_product(scalar(2;clamped...),GT.lagrange_space(gamma,1)),
+            ((u,p),(v,q))->volume(u,v)+GT.∫(x->p(x)*v(x)+3u(x)*q(x),dG),(;),()),
+        ("no Dirichlet DOFs",scalar(2),volume,(;),()),
+    ]
+    @testset "$name" for (name,V,a,assembly_options,variants) in cases
+        ncontributions = length(GT.contributions(a(GT.form_argument_quantity(V,2),GT.form_argument_quantity(V,1))))
+        for kwargs in ((;),variants...)
+            rows = get(kwargs,:free_or_dirichlet,GT.FREE)
+            expected = map((GT.FREE,GT.DIRICHLET)) do columns
+                GT.assemble_matrix(a,Float64,V,V;assembly_method=coo,assembly_options,free_or_dirichlet=(rows,columns))
+            end
+            @test any(!iszero,first(expected))
+            A,Ad,cache = GT.assemble_matrix_with_free_and_dirichlet_columns(a,Float64,V,V;
+                assembly_options,reuse=Val(true),kwargs...)
+            @test length(cache.loops) == ncontributions
+            for _ in 1:2
+                @test size(A) == size(expected[1]) && size(Ad) == size(expected[2])
+                @test A ≈ expected[1] rtol=1e-12
+                @test Ad ≈ expected[2] rtol=1e-12
+                fill!(nonzeros(A),NaN)
+                fill!(nonzeros(Ad),NaN)
+                @test GT.update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache) === (A,Ad)
+            end
+        end
+    end
+    # The entries of A and of Ad fit the index type of the matrices, those of both do not.
+    square = GT.cartesian_mesh((0,1,0,1),(5,5);simplexify=false)
+    W = GT.lagrange_space(GT.interior(square),1;dirichlet_boundary=GT.boundary(square))
+    dW = GT.measure(GT.interior(square),2)
+    b = (u,v) -> GT.∫(x->u(x)*v(x),dW)
+    A,Ad,cache = GT.assemble_matrix_with_free_and_dirichlet_columns(b,Float64,W,W;
+        assembly_options=(;matrix=(;index_type=Int8)),reuse=Val(true))
+    @test A isa SparseMatrixCSC{Float64,Int8} && Ad isa SparseMatrixCSC{Float64,Int8}
+    @test nnz(A) <= typemax(Int8) && nnz(Ad) <= typemax(Int8) && nnz(A)+nnz(Ad) > typemax(Int8)
+    argument = only(cache.loops).argument
+    @test eltype(domain_cache(argument).positions) === Int64
+    for (matrix,columns) in ((A,GT.FREE),(Ad,GT.DIRICHLET))
+        @test matrix ≈ GT.assemble_matrix(b,Float64,W,W;free_or_dirichlet=(GT.FREE,columns)) rtol=1e-12
+    end
+    # The kernel fills the values of the matrices directly, without allocations; the matrices
+    # do not share memory, so inserting an entry into one leaves the other unchanged.
+    values = GT.element_csc_matrix_storage(argument.allocation).nzval
+    @test values.free === nonzeros(A) && values.dirichlet === nonzeros(Ad)
+    @test values == [nonzeros(A);nonzeros(Ad)]
+    allocated_by_update(A,Ad,cache) = @allocated GT.update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache)
+    allocated_by_update(A,Ad,cache)
+    @test allocated_by_update(A,Ad,cache) == 0
+    # The entries of Ad are updated in place even if the user changes the entries of A.
+    before = copy(nonzeros(Ad))
+    A[end,1] = 1
+    @test nonzeros(Ad) == before
+    fill!(nonzeros(Ad),NaN)
+    GT.update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache)
+    @test nonzeros(Ad) ≈ before rtol=1e-12
 end
 
 # Element vectors are element CSC blocks with one column. COO vectors scatter by DOF IDs

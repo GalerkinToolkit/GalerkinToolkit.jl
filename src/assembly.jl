@@ -77,9 +77,38 @@ function allocate_matrix(::Type{T},space_i::AbstractSpace,space_j::AbstractSpace
         assembly_options = (;),
         kwargs... # hide other unused args
         ) where T
-    free_or_diri_i, free_or_diri_j = free_or_dirichlet
     method = matrix_assembly_method(;assembly_method...)
     options = matrix_assembly_options(;assembly_options...)
+    malloc = allocate_matrix_storage(T,method,options,space_i,space_j,domains,free_or_dirichlet)
+    prepare_matrix_allocation(method,malloc,space_i,space_j,domains)
+end
+
+"""
+    allocate_matrix_with_free_and_dirichlet_columns(T, test_space, trial_space, domains...;
+        free_or_dirichlet=FREE, kwargs...)
+
+Allocate the free and the Dirichlet columns of one matrix, `A` and `Ad`, to be filled by the
+same kernels (see [`FreeAndDirichletAllocation`](@ref)). `free_or_dirichlet` selects the rows
+of both matrices.
+"""
+function allocate_matrix_with_free_and_dirichlet_columns(::Type{T},
+        space_i::AbstractSpace,space_j::AbstractSpace,domains::AbstractDomain...;
+        free_or_dirichlet = FREE, # Rows
+        assembly_method = (;),
+        assembly_options = (;),
+        kwargs... # hide other unused args
+        ) where T
+    method = matrix_assembly_method(;assembly_method...)
+    options = matrix_assembly_options(;assembly_options...)
+    free,dirichlet = map((FREE,DIRICHLET)) do columns
+        allocate_matrix_storage(T,method,options,space_i,space_j,domains,(free_or_dirichlet,columns))
+    end
+    prepare_free_and_dirichlet_allocation(method,free,dirichlet,space_i,space_j,domains)
+end
+
+# A matrix allocation without the position tables of the domains (prepare_matrix_allocation).
+function allocate_matrix_storage(::Type{T},method,options,space_i,space_j,domains,free_or_dirichlet) where T
+    free_or_diri_i, free_or_diri_j = free_or_dirichlet
     dofs_i = GT.dofs(space_i,free_or_diri_i)
     dofs_j = GT.dofs(space_j,free_or_diri_j)
     counter = GT.counter(method,T,dofs_i,dofs_j;options...)
@@ -97,8 +126,7 @@ function allocate_matrix(::Type{T},space_i::AbstractSpace,space_j::AbstractSpace
     else 
         alloc_0
     end
-    malloc = MatrixAllocation(alloc,free_or_dirichlet,dof_maps)
-    prepare_matrix_allocation(method,malloc,space_i,space_j,domains)
+    MatrixAllocation(alloc,free_or_dirichlet,dof_maps)
 end
 
 function allocate_matrix_barrier!(counter, domains, space_i, space_j, fields_i, fields_j, free_or_diri_i, free_or_diri_j, dof_map_i, dof_map_j)
@@ -1112,9 +1140,7 @@ function allocate_matrix_from_sparsity(method::MonolithicAssembly,counter,args)
 end
 
 function allocate_matrix_from_sparsity(::ElementCSCAssembly,counter,args)
-    domains,space_i,space_j = args[1],args[2],args[3]
-    entity_counts = map(num_faces,domains)
-    element_csc_matrix_allocation(counter,num_fields(space_i),num_fields(space_j),entity_counts)
+    element_csc_matrix_allocation(counter)
 end
 
 prepare_matrix_allocation(method,malloc,space_i,space_j,domains) = malloc
@@ -1124,37 +1150,42 @@ function prepare_matrix_allocation(method::MonolithicAssembly,malloc,space_i,spa
 end
 
 function prepare_matrix_allocation(::ElementCSCAssembly,malloc,space_i,space_j,domains)
-    storage = element_csc_matrix_storage(malloc.allocation)
-    caches = map(storage.domain_caches,domains) do cache,domain
-        rows = map(space->element_csc_dof_arrays(space,domain),fields(space_i))
-        columns = map(space->element_csc_dof_arrays(space,domain),fields(space_j))
-        entries_per_element = prepare_element_csc_domain_blocks!(malloc,cache,space_i,space_j,domain,rows,columns)
-        nentities = num_faces(domain)
-        # The table holds matrix positions (at most nnz, which fits the index type) and is
-        # indexed with Int: its length may exceed the index type. The entries of one element
-        # (block offsets, in the index type) were checked by prepare_element_csc_domain_blocks!.
-        prepared = ElementCSCDomainCache(zeros(eltype(cache.positions),entries_per_element,nentities),
-            cache.block_offsets,cache.block_sizes)
-        precompute_element_csc_positions!(malloc,prepared,domain,rows,columns)
-        prepared
-    end
-    allocation = with_element_csc_domain_caches(malloc.allocation,caches)
-    MatrixAllocation(allocation,malloc.free_or_dirichlet,malloc.dof_maps)
+    Ti = eltype(element_csc_matrix_storage(malloc.allocation).rowval)
+    caches = map(domain -> element_csc_domain_cache(Ti,malloc,(malloc,),space_i,space_j,domain),domains)
+    with_element_csc_domain_caches(malloc,caches)
 end
 
-function element_csc_matrix_allocation(csc::CachedCSCCounterStep1,ni,nj,entity_counts::Tuple)
+# The position table of one domain. Its kernel fills `matrices` (allocations with the same
+# rows and fields), whose entries are numbered consecutively; `selection` is an allocation
+# that selects the DOFs of all of them.
+function element_csc_domain_cache(::Type{Ti},selection,matrices,space_i,space_j,domain) where Ti
+    ni,nj = num_fields(space_i),num_fields(space_j)
+    cache = ElementCSCDomainCache(zeros(Ti,0,num_faces(domain)),fill(-one(Ti),ni,nj),zeros(Ti,4,ni,nj))
+    rows = map(space->element_csc_dof_arrays(space,domain),fields(space_i))
+    columns = map(space->element_csc_dof_arrays(space,domain),fields(space_j))
+    entries_per_element = prepare_element_csc_domain_blocks!(selection,cache,space_i,space_j,domain,rows,columns)
+    # The table holds matrix positions (at most the number of entries of the matrices, which
+    # fits Ti) and is indexed with Int: its length may exceed the index type. The entries of one
+    # element (block offsets, of type Ti) were checked by prepare_element_csc_domain_blocks!.
+    prepared = ElementCSCDomainCache(zeros(Ti,entries_per_element,num_faces(domain)),
+        cache.block_offsets,cache.block_sizes)
+    first_position = 0
+    for malloc in matrices
+        precompute_element_csc_positions!(malloc,prepared,domain,rows,columns,first_position)
+        first_position += length(element_csc_matrix_storage(malloc.allocation).rowval)
+    end
+    prepared
+end
+
+# Without the position tables of the domains, which prepare_matrix_allocation adds.
+function element_csc_matrix_allocation(csc::CachedCSCCounterStep1)
     colptr = compact_csc_structure!(csc)
-    T = eltype(csc.matrix_type)
-    Ti = eltype(csc.rowval)
-    caches = map(entity_counts) do nentities
-        ElementCSCDomainCache(zeros(Ti,0,nentities),fill(-one(Ti),ni,nj),zeros(Ti,4,ni,nj))
-    end
-    ElementCSCMatrixAllocation(csc.nrows,csc.ncols,colptr,csc.rowval,
-        zeros(T,length(csc.rowval)),caches)
+    nzval = zeros(eltype(csc.matrix_type),length(csc.rowval))
+    ElementCSCMatrixAllocation(csc.nrows,csc.ncols,colptr,csc.rowval,nzval,())
 end
 
-function element_csc_matrix_allocation(counter::MonolithicAssemblyCounter,ni,nj,entity_counts::Tuple)
-    MonolithicAssemblyAllocation(element_csc_matrix_allocation(counter.counter,ni,nj,entity_counts),
+function element_csc_matrix_allocation(counter::MonolithicAssemblyCounter)
+    MonolithicAssemblyAllocation(element_csc_matrix_allocation(counter.counter),
         counter.offsets,counter.block_mask)
 end
 
@@ -1170,7 +1201,27 @@ function with_element_csc_domain_caches(alloc::MonolithicAssemblyAllocation,cach
         alloc.offsets,alloc.block_mask)
 end
 
+function with_element_csc_domain_caches(malloc::MatrixAllocation,caches)
+    MatrixAllocation(with_element_csc_domain_caches(malloc.allocation,caches),
+        malloc.free_or_dirichlet,malloc.dof_maps)
+end
+
+with_element_csc_values(alloc::ElementCSCMatrixAllocation,values) =
+    ElementCSCMatrixAllocation(alloc.nrows,alloc.ncols,alloc.colptr,alloc.rowval,values,alloc.domain_caches)
+
+with_element_csc_values(alloc::ElementCSCDomainAllocation,values) =
+    ElementCSCDomainAllocation(values,alloc.cache)
+
+with_element_csc_values(alloc::MonolithicAssemblyAllocation,values) =
+    MonolithicAssemblyAllocation(with_element_csc_values(alloc.allocation,values),
+        alloc.offsets,alloc.block_mask)
+
+with_element_csc_values(malloc::MatrixAllocation,values) =
+    MatrixAllocation(with_element_csc_values(malloc.allocation,values),
+        malloc.free_or_dirichlet,malloc.dof_maps)
+
 is_element_csc_allocation(alloc) = false
+is_element_csc_allocation(malloc::MatrixAllocation) = is_element_csc_allocation(malloc.allocation)
 is_element_csc_allocation(::Union{ElementCSCMatrixAllocation,ElementCSCDomainAllocation}) = true
 is_element_csc_allocation(alloc::MonolithicAssemblyAllocation) = is_element_csc_allocation(alloc.allocation)
 
@@ -1263,7 +1314,7 @@ function prepare_element_csc_domain_blocks!(malloc,cache,space_i,space_j,domain,
     entries_per_element
 end
 
-function precompute_element_csc_positions!(malloc,cache,domain,rows,columns)
+function precompute_element_csc_positions!(malloc,cache,domain,rows,columns,first_position=0)
     alloc = malloc.allocation
     free_i,free_j = malloc.free_or_dirichlet
     map_i,map_j = malloc.dof_maps
@@ -1285,7 +1336,7 @@ function precompute_element_csc_positions!(malloc,cache,domain,rows,columns)
                     skip_dof(row,free_i) && continue
                     skip_dof(column,free_j) && continue
                     index = indices[i,j,side_i,side_j]
-                    cache.positions[offset+index,face] = element_csc_matrix_position(alloc,
+                    cache.positions[offset+index,face] = first_position + element_csc_matrix_position(alloc,
                         map_i(row),map_j(column),field_i,field_j)
                 end
             end
@@ -1617,6 +1668,113 @@ function compress!(alloc::ElementCSCMatrixAllocation,A::SparseMatrixCSC,cache)
         copyto!(A.nzval,alloc.nzval)
     end
     A
+end
+
+# The free and the Dirichlet columns of one matrix
+
+"""
+    FreeAndDirichletAllocation
+
+The allocations of `A` and `Ad`, the free and the Dirichlet columns of one matrix, filled by
+the same kernels: the element matrices hold the entries of both. With `element_csc_assembly()`,
+`domain_allocations` has the scatter argument of each domain's kernel, whose position table
+numbers the entries of `Ad` after those of `A`. The other methods scatter by DOF IDs into the
+two allocations in turn, and `domain_allocations` is empty.
+"""
+struct FreeAndDirichletAllocation{A<:MatrixAllocation,B<:MatrixAllocation,C<:Tuple} <: AbstractType
+    free::A
+    dirichlet::B
+    domain_allocations::C
+end
+
+Base.eltype(alloc::FreeAndDirichletAllocation) = eltype(alloc.free)
+is_element_csc_allocation(alloc::FreeAndDirichletAllocation) = is_element_csc_allocation(alloc.free)
+
+prepare_free_and_dirichlet_allocation(method,free,dirichlet,space_i,space_j,domains) =
+    FreeAndDirichletAllocation(free,dirichlet,())
+
+function prepare_free_and_dirichlet_allocation(method::MonolithicAssembly,free,dirichlet,space_i,space_j,domains)
+    prepare_free_and_dirichlet_allocation(method.method,free,dirichlet,space_i,space_j,domains)
+end
+
+function prepare_free_and_dirichlet_allocation(::ElementCSCAssembly,free,dirichlet,space_i,space_j,domains)
+    storages = map(malloc -> element_csc_matrix_storage(malloc.allocation),(free,dirichlet))
+    values = FreeAndDirichletValues(map(storage -> storage.nzval,storages)...)
+    # The entries of each matrix fit the index type, but those of both may not.
+    index_type = eltype(first(storages).rowval)
+    Ti = length(values) <= typemax(index_type) ? index_type : Int64
+    selection = MatrixAllocation(free.allocation,
+        (first(free.free_or_dirichlet),FREE_AND_DIRICHLET),free.dof_maps)
+    domain_allocations = map(domains) do domain
+        cache = element_csc_domain_cache(Ti,selection,(free,dirichlet),space_i,space_j,domain)
+        with_element_csc_values(
+            element_csc_domain(with_element_csc_domain_caches(selection,(cache,)),1),values)
+    end
+    FreeAndDirichletAllocation(free,dirichlet,domain_allocations)
+end
+
+# The values of A followed by those of Ad. They are separate arrays on the CPU: with one
+# shared array, inserting an entry into A would overwrite Ad. `nfree` is the number of entries
+# of A that the position tables were made for: users may change the length of nonzeros(A).
+struct FreeAndDirichletValues{T,V<:AbstractVector{T}} <: AbstractVector{T}
+    free::V
+    dirichlet::V
+    nfree::Int
+end
+
+FreeAndDirichletValues(free,dirichlet) = FreeAndDirichletValues(free,dirichlet,length(free))
+
+Base.size(values::FreeAndDirichletValues) = (values.nfree+length(values.dirichlet),)
+
+Base.@propagate_inbounds function Base.getindex(values::FreeAndDirichletValues,p::Int)
+    (;free,dirichlet,nfree) = values
+    p <= nfree ? free[p] : dirichlet[p-nfree]
+end
+
+Base.@propagate_inbounds element_csc_add!(values::FreeAndDirichletValues,p,v,atomic::Val{false}) =
+    free_or_dirichlet_add!(values,p,v,atomic)
+Base.@propagate_inbounds element_csc_add!(values::FreeAndDirichletValues,p,v,atomic::Val{true}) =
+    free_or_dirichlet_add!(values,p,v,atomic)
+
+Base.@propagate_inbounds function free_or_dirichlet_add!(values,p,v,atomic)
+    (;free,dirichlet,nfree) = values
+    if p <= nfree
+        element_csc_add!(free,p,v,atomic)
+    else
+        element_csc_add!(dirichlet,p-nfree,v,atomic)
+    end
+end
+
+function matrix_assembly_contribution_allocation(alloc::FreeAndDirichletAllocation,domain_id)
+    is_element_csc_allocation(alloc) ? alloc.domain_allocations[domain_id] : alloc
+end
+
+function contribute!(alloc::FreeAndDirichletAllocation,vals,dofs_i,dofs_j,field_i=1,field_j=1)
+    contribute!(alloc.free,vals,dofs_i,dofs_j,field_i,field_j)
+    contribute!(alloc.dirichlet,vals,dofs_i,dofs_j,field_i,field_j)
+    nothing
+end
+
+function reset!(alloc::FreeAndDirichletAllocation)
+    reset!(alloc.free)
+    reset!(alloc.dirichlet)
+    alloc
+end
+
+function compress(alloc::FreeAndDirichletAllocation;reuse=Val(false))
+    if val_parameter(reuse)
+        A,A_cache = compress(alloc.free;reuse)
+        Ad,Ad_cache = compress(alloc.dirichlet;reuse)
+        (A,Ad),(A_cache,Ad_cache)
+    else
+        (compress(alloc.free),compress(alloc.dirichlet))
+    end
+end
+
+function compress!(alloc::FreeAndDirichletAllocation,(A,Ad)::Tuple,(A_cache,Ad_cache)::Tuple)
+    compress!(alloc.free,A,A_cache)
+    compress!(alloc.dirichlet,Ad,Ad_cache)
+    (A,Ad)
 end
 
 """

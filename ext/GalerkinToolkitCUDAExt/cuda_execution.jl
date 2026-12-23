@@ -31,13 +31,38 @@ function GT.validate_assembly(execution::GT.CUDAExecution)
     nothing
 end
 
-function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
-    GT.is_element_csc_allocation(allocation.allocation) || throw(ArgumentError(
+function check_cuda_matrix_allocation(allocation)
+    GT.is_element_csc_allocation(allocation) || throw(ArgumentError(
         "CUDA matrix assembly currently requires element_csc_assembly()"))
+end
+
+function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation)
+    check_cuda_matrix_allocation(allocation)
     # One thread per element reads entry e of its element: the entry-major layout keeps
     # consecutive elements of an entry contiguous, so a warp's position loads coalesce.
     Adapt.adapt(CuArray,GT.to_layout(allocation,GT.EntryMajorLayout()))
 end
+
+# The values of A and Ad are two views of one device array, which the kernels index with the
+# positions of the tables. Selecting one of two arrays for each entry would cost 37 % for
+# Poisson Q1 on the A100 (3 % for Q2).
+function GT.prepare_matrix_allocation(::GT.CUDAExecution,allocation::GT.FreeAndDirichletAllocation)
+    check_cuda_matrix_allocation(allocation)
+    (;free,dirichlet,domain_allocations) = allocation
+    nfree,ndirichlet = map((free,dirichlet)) do malloc
+        length(GT.element_csc_matrix_storage(malloc.allocation).nzval)
+    end
+    values = CUDA.zeros(eltype(allocation),nfree+ndirichlet)
+    GT.FreeAndDirichletAllocation(
+        Adapt.adapt(CuArray,GT.with_element_csc_values(free,view(values,1:nfree))),
+        Adapt.adapt(CuArray,GT.with_element_csc_values(dirichlet,view(values,nfree+1:nfree+ndirichlet))),
+        map(domain_allocations) do argument
+            argument = GT.with_element_csc_values(argument,values)
+            Adapt.adapt(CuArray,GT.to_layout(argument,GT.EntryMajorLayout()))
+        end)
+end
+
+GT.backend_vector(::GT.CUDAExecution,x) = CuArray(x)
 
 function GT.prepare_vector_allocation(::GT.CUDAExecution,allocation)
     GT.is_direct_vector_allocation(allocation.allocation) || throw(ArgumentError(

@@ -1394,6 +1394,17 @@ function face_interior_nodes_from_mesh_face(fe,d)
     end
 end
 
+# Permutations for the d-faces of a reference geometry that own no nodes or DOFs: one empty
+# permutation per admissible vertex permutation of each face, because the DOF numbering
+# indexes this list with the ids of face_permutation_ids.
+function empty_face_permutations(geo,d)
+    geo_mesh = mesh(geo)
+    ftype_to_nperms = map(g->length(vertex_permutations(g)),reference_domains(geo_mesh,d))
+    map(face_reference_id(geo_mesh,d)) do ftype
+        [Int32[] for _ in 1:ftype_to_nperms[ftype]]
+    end
+end
+
 function face_interior_node_permutations(fe::LagrangeFaceSpace,d)
     if conforming(fe)
         face_interior_node_permutations_from_mesh_face(fe,d)
@@ -1402,7 +1413,7 @@ function face_interior_node_permutations(fe::LagrangeFaceSpace,d)
         if  d == D
             [[ collect(Int32,1:num_interior_nodes(fe)) ]]
         else
-            [[ Int32[] ] for _ in 1:num_faces(mesh(domain(fe)),d)]
+            empty_face_permutations(domain(fe),d)
         end
     end
 end
@@ -2384,7 +2395,7 @@ function face_own_dof_permutations(fe::RaviartThomasFaceSpace,d)
     elseif D-1 == d
         map(workspace->workspace.permutations,fe.workspace.face_workspace)
     else
-        [ [Int32[]] for _ in 1:num_faces(mesh(fe.domain),d)]
+        empty_face_permutations(fe.domain,d)
     end
 end
 

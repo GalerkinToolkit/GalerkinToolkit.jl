@@ -241,6 +241,9 @@ validate_assembly(::Union{SerialExecution,CPUThreadedExecution}) = nothing
 prepare_matrix_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
 prepare_vector_allocation(::Union{SerialExecution,CPUThreadedExecution},allocation) = allocation
 
+# A host vector as an array that the matrices of the backend can be multiplied with.
+backend_vector(::AbstractAssemblyExecution,x) = x
+
 finish_assembly!(::AbstractAssemblyExecution) = nothing
 validate_parameters(::AbstractAssemblyExecution,parameters) = nothing
 validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
@@ -634,6 +637,20 @@ selected at assembly time.
 function assemble_matrix(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    kwargs...
+    ) where T
+    A,cache = assemble_allocated_matrix(allocate_matrix,f,T,trial_space,test_space;parameters,kwargs...)
+    if val_parameter(reuse)
+        A, cache
+    else
+        A
+    end
+end
+
+# `allocate` is allocate_matrix, or allocate_matrix_with_free_and_dirichlet_columns to fill
+# the pair (A,Ad) with the same kernels. Returns the matrix, or the pair, and the update cache.
+function assemble_allocated_matrix(allocate,f,::Type{T},trial_space,test_space;
+    parameters = (),
     execution::AbstractAssemblyExecution = SerialExecution(),
     optimize_options = nothing,
     kwargs...
@@ -649,9 +666,9 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     integral = f(du,dv)
     contributions = GT.contributions(integral)
     domains = map(GT.domain,contributions)
-    host_alloc = allocate_matrix(T,test_space,trial_space,domains...;kwargs...)
+    host_alloc = allocate(T,test_space,trial_space,domains...;kwargs...)
     alloc = prepare_matrix_allocation(execution,host_alloc)
-    if threaded && !is_element_csc_allocation(alloc.allocation)
+    if threaded && !is_element_csc_allocation(alloc)
         throw(ArgumentError("threaded matrix assembly requires element_csc_assembly()"))
     end
     domain_ids = ntuple(identity,length(contributions))
@@ -666,15 +683,10 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
         run_assembly!(runner,parameters)
         runner
     end
-    b, matrix_cache = compress(alloc;reuse=Val(true))
+    A, matrix_cache = compress(alloc;reuse=Val(true))
     finish_assembly!(execution)
     parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    cache = (;loops,alloc,matrix_cache,execution,parameter_count)
-    if val_parameter(reuse)
-        b, cache
-    else
-        b
-    end
+    A, (;loops,alloc,matrix_cache,execution,parameter_count)
 end
 
 function update_matrix!(A,cache;parameters=())
@@ -687,18 +699,26 @@ function update_matrix!(A,cache;parameters=())
     A
 end
 
+"""
+    assemble_matrix_with_free_and_dirichlet_columns(f, T, trial_space, test_space; kwargs...)
+
+Assemble `A` and `Ad`, the free and the Dirichlet columns of a bilinear form, e.g. to impose
+strong Dirichlet conditions: `A*x = b - Ad*xd`. Both are filled by the same kernels, at the
+cost of assembling `A` alone. `free_or_dirichlet` selects the rows of both matrices; the other
+keyword arguments are those of [`assemble_matrix`](@ref). `reuse=Val(true)` returns a cache
+for `update_matrix_with_free_and_dirichlet_columns!`.
+
+With `CUDAExecution()`, the values of `A` and `Ad` are views of one device array: do not
+resize `nonzeros(A)`.
+"""
 function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
     free_or_dirichlet = FREE, # Rows
     kwargs...
     ) where T
-    # We are doing two calls, this can be optimized
-    A,Acache = assemble_matrix(f,T,trial_space,test_space;
-        parameters,reuse=Val(true),free_or_dirichlet=(free_or_dirichlet,FREE),kwargs...)
-    Ad,Adcache = assemble_matrix(f,T,trial_space,test_space;
-        parameters,reuse=Val(true),free_or_dirichlet=(free_or_dirichlet,DIRICHLET),kwargs...)
-    cache = (Acache,Adcache)
+    (A,Ad),cache = assemble_allocated_matrix(allocate_matrix_with_free_and_dirichlet_columns,
+        f,T,trial_space,test_space;parameters,free_or_dirichlet,kwargs...)
     if val_parameter(reuse)
         A,Ad,cache
     else
@@ -707,10 +727,7 @@ function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space
 end
 
 function update_matrix_with_free_and_dirichlet_columns!(A,Ad,cache;parameters=())
-    (Acache,Adcache) = cache
-    update_matrix!(A,Acache;parameters)
-    update_matrix!(Ad,Adcache;parameters)
-    A,Ad
+    update_matrix!((A,Ad),cache;parameters)
 end
 
 # 1 and 2 forms.
@@ -766,6 +783,7 @@ end
 
 function PartitionedSolvers_linear_problem(uhd::DiscreteField,a,l,V=GT.space(uhd);
         assembly_method = (;),
+        execution::AbstractAssemblyExecution = SerialExecution(),
         kwargs...
     )
     U = GT.space(uhd)
@@ -773,8 +791,8 @@ function PartitionedSolvers_linear_problem(uhd::DiscreteField,a,l,V=GT.space(uhd
     method = vector_assembly_method(;assembly_method...)
     xd = vector_from_values(method,diri_vals)
     T = eltype(xd)
-    A,Ad,b = assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,T,U,V;assembly_method,kwargs...)
-    mul!(b,Ad,xd,-1,1)
+    A,Ad,b = assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,T,U,V;assembly_method,execution,kwargs...)
+    mul!(b,Ad,backend_vector(execution,xd),-1,1)
     x = similar(b,axes(A,2))
     fill!(x,zero(eltype(x)))
     PS.linear_problem(x,A,b)
