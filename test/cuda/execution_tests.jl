@@ -620,7 +620,6 @@ end
     host = GT.interpolate(GT.analytical_field(g,Ω),Pf)
     free,diri = CuArray(GT.free_values(host)),CuArray(GT.dirichlet_values(host))
     uh = GT.discrete_field(Pf,free,diri)
-    @test GT.tabulated_lagrange_discrete_field(GT.value,uh,GT.leaf_term(nothing),Ω)
     A,cache = GT.assemble_matrix(form(uh,dμ),Float64,V,V;
         execution=GT.CUDAExecution(),assembly_method,reuse=Val(true))
     @test SparseMatrixCSC(A) ≈ GT.assemble_matrix(form(host,dμ),Float64,V,V;assembly_method) rtol=2e-11 atol=1e-12

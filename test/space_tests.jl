@@ -671,4 +671,91 @@ end
     end
     @test length(GT.free_dofs(GT.raviart_thomas_space(GT.interior(tets),0))) == GT.num_faces(tets,2)
 end
+
+# Matrix-valued spaces: same numbering and values as a vector-valued space with as many components.
+@testset "Matrix-valued Lagrange spaces" begin
+    J = ForwardDiff.jacobian
+    for (dim,k,simplexify) in ((2,2,true),(3,1,false))
+        mesh = GT.cartesian_mesh(ntuple(i->isodd(i) ? 0 : 1,2dim),ntuple(_->2,dim);simplexify)
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        dΩ = GT.measure(Ω,2k)
+        L = dim*dim
+        V = GT.lagrange_space(Ω,k;tensor_size=Val((dim,dim)),dirichlet_boundary=Γ)
+        W = GT.lagrange_space(Ω,k;tensor_size=Val((L,)),dirichlet_boundary=Γ)
+        @test GT.face_dofs(V) == GT.face_dofs(W)
+        @test length(GT.dirichlet_dofs(V)) == length(GT.dirichlet_dofs(W))
+        c = SMatrix{dim,dim}(ntuple(Float64,L))
+        s = GT.analytical_field(x->(1+x[1])*c,Ω)
+        t = GT.analytical_field(x->(1+x[1])*SVector(Tuple(c)),Ω)
+        vector(l,V) = GT.assemble_vector(l,Float64,V)
+        @test vector(v->∫(x->s(x)⋅v(x),dΩ),V) ≈ vector(v->∫(x->t(x)⋅v(x),dΩ),W)
+        @test vector(v->∫(x->v(x)[1,2],dΩ),V) ≈ vector(v->∫(x->v(x)[1+dim],dΩ),W)
+        if dim == 2 # the loops of the 3D case are slow to compile
+            mass = (u,v)->∫(x->u(x)⋅v(x),dΩ)
+            @test GT.assemble_matrix(mass,Float64,V,V) ≈ GT.assemble_matrix(mass,Float64,W,W)
+        end
+        sh,th = GT.interpolate(s,V),GT.interpolate(t,W)
+        @test GT.free_values(sh) ≈ GT.free_values(th)
+        @test GT.dirichlet_values(sh) ≈ GT.dirichlet_values(th)
+        @test sum(∫(x->(sh(x)-s(x))⋅(sh(x)-s(x)),dΩ)) < 1e-20
+        @test vector(v->∫(x->sh(x)⋅v(x),dΩ),V) ≈ vector(v->∫(x->s(x)⋅v(x),dΩ),V)
+    end
+end
+
+@testset "Products of product spaces" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    V,Q,W = GT.lagrange_space(Ω,2),GT.lagrange_space(Ω,1),GT.lagrange_space(Ω,0;continuous=Val(false))
+    for X in ((V×Q)×(Q×W),V×Q×Q×W,V×(Q×(Q×W)))
+        @test map(field->GT.field(X,field),(1,2,3,4)) === (V,Q,Q,W)
+    end
+end
+
+# The normal flux of a Raviart-Thomas field is continuous, on meshes whose facets are seen
+# with different orientations by the two cells around them (tets) and on non-affine cells.
+@testset "Raviart-Thomas spaces are div-conforming" begin
+    J = ForwardDiff.jacobian
+    tets = GT.with_gmsh(;options=["General.Terminal"=>0]) do gmsh
+        gmsh.model.occ.addBox(0,0,0,1,1,1)
+        gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMin",1)
+        gmsh.option.setNumber("Mesh.SaveAll",1)
+        gmsh.model.mesh.generate(3)
+        GT.mesh_from_gmsh(gmsh)
+    end
+    quads = GT.cartesian_mesh((0,1,0,2),(3,3))
+    distorted = GT.replace_node_coordinates(quads,
+        [x+0.08*sin(π*x[1])*sin(π*x[2]/2)*SVector(1.0,-0.7) for x in GT.node_coordinates(quads)])
+    for (mesh,k,affine,nfacet_dofs) in ((tets,1,true,3),(distorted,1,false,2))
+        D = GT.num_dims(mesh)
+        Ω,Λ,Γ = GT.interior(mesh),GT.skeleton(mesh),GT.boundary(mesh)
+        n = GT.unit_normal(mesh,D-1)
+        dΩ,dΛ,dΓ = map(domain->GT.measure(domain,2k+4),(Ω,Λ,Γ))
+        V = GT.raviart_thomas_space(Ω,k;dirichlet_boundary=Γ)
+        @test length(GT.dirichlet_dofs(V)) == nfacet_dofs*GT.num_faces(Γ)
+        c = SVector(ntuple(Float64,D))
+        # The mapped spaces contain x only on affine cells.
+        f = GT.analytical_field(affine ? (x->c+2x) : (x->c),Ω)
+        u = GT.interpolate(f,V)
+        @test sum(∫(x->(u(x)-f(x))⋅(u(x)-f(x)),dΩ)) < 1e-20
+        GT.free_values(u) .= sin.(1:length(GT.free_values(u)))
+        # Dirichlet values are the normal flux on the boundary.
+        @test sum(∫(x->((u(x)-f(x))⋅n(x))^2,dΓ)) < 1e-20
+        flux(u,x) = u[1](x)⋅n[1](x)
+        jump(u,x) = u[1](x)⋅n[1](x)+u[2](x)⋅n[2](x)
+        @test sum(∫(x->jump(u,x)^2,dΛ)) < 1e-20*sum(∫(x->flux(u,x)^2,dΛ))
+        # Divergence theorem for each shape function: also on the boundary facets.
+        X = GT.raviart_thomas_space(Ω,k)
+        for execution in (affine ? GT.SerialExecution() : GT.CPUThreadedExecution(workers=2),)
+            b = GT.assemble_vector(v->∫(x->tr(J(v,x)),dΩ),Float64,X;execution)
+            @test b ≈ GT.assemble_vector(v->∫(x->v(x)⋅n(x),dΓ),Float64,X;execution)
+            @test norm(b) > 0
+            Q = GT.lagrange_space(Ω,k;continuous=Val(false))
+            B = GT.assemble_matrix((u,q)->∫(x->tr(J(u,x))*q(x),dΩ),Float64,X,Q;execution)
+            w = GT.rand_field(Float64,X)
+            @test B*GT.free_values(w) ≈ GT.assemble_vector(q->∫(x->tr(J(w,x))*q(x),dΩ),Float64,Q;execution)
+        end
+    end
+end
+
 end # module

@@ -269,7 +269,7 @@ function values_from_vector!(s::MonolithicAssembly,coeffs::BVector,x)
     for field in 1:nfields
         pend = blocklasts(dofs)[field]
         pini = 1 + pend - length(blocks(dofs)[field])
-        copyto!(coeffs[Block(field)],view(x,pini:pend))
+        copyto!(view(coeffs,Block(field)),view(x,pini:pend)) # coeffs[Block(field)] is a copy
     end
     coeffs
 end

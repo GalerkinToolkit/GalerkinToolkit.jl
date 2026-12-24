@@ -224,4 +224,130 @@ end
     end
 end
 
+# Interpolated fields as coefficients. They are polynomials of their spaces, so the same
+# form with analytical fields, assembled on the CPU, is the reference.
+@testset "CUDA load vectors with discrete fields" begin
+    J = ForwardDiff.jacobian
+    mesh = sheared_mesh(2,4,false)
+    GT.group_faces(mesh,2)["half"] = Int32.(1:8)
+    Ω,Ωh,Γ = GT.interior(mesh),GT.interior(mesh;group_names=["half"]),GT.boundary(mesh)
+    GT.group_interior_faces!(mesh;group_name="interior faces")
+    Λ = GT.skeleton(mesh;group_names=["interior faces"])
+    dΩ,dΩh,dΓ,dΛ = GT.measure(Ω,4),GT.measure(Ωh,4),GT.measure(Γ,4),GT.measure(Λ,4)
+    n = GT.unit_normal(mesh,1)
+    u_(x) = SVector(x[1]^2+x[2],x[1]*x[2]-1)
+    p_(x) = 1+2sum(x)
+    u,Du,p,Dp = map(f->GT.analytical_field(f,Ω),(u_,x->J(u_,x),p_,x->∇(p_,x)))
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)),dirichlet_boundary=Γ)
+    Q,Qd = GT.lagrange_space(Ω,1),GT.lagrange_space(Ω,1;continuous=Val(false))
+    M,Qh = GT.lagrange_space(Γ,1),GT.lagrange_space(Ωh,1)
+    X = GT.lagrange_space(Ω,2;tensor_size=Val((2,)))×Q
+    # The fields of a product space, a multiplier and a field on a part of the cells.
+    xh = GT.zero_field(Float64,V×Q)
+    uh,ph = xh
+    GT.interpolate!(u,GT.field(xh,1))
+    GT.interpolate!(p,GT.field(xh,2))
+    pd,ph_half = GT.interpolate(p,Qd),GT.interpolate(GT.analytical_field(p_,Ωh),Qh)
+    ph_half = GT.discrete_field(Qh,view(GT.free_values(ph_half),:),view(GT.dirichlet_values(ph_half),:))
+    mh = GT.interpolate(GT.analytical_field(p_,Γ),M)
+    residual(u,Du,p) = ((v,q),) -> GT.∫(x->Du(x)⋅J(v,x)+(Du(x)*u(x))⋅v(x)-p(x)*tr(J(v,x))+q(x)*tr(Du(x)),dΩ)
+    boundary(u,Dp,m) = ((v,q),) -> GT.∫(x->m(x)*(v(x)⋅n(x))+(n(x)⋅Dp(x)+u(x)⋅n(x))*q(x),dΓ)
+    jumps(mean,flux) = q -> GT.∫(x->(mean(x)+flux(x))*(q[1](x)-q[2](x)),dΛ)
+    for (l,l_ref,space) in (
+            (residual(uh,x->J(uh,x),ph), residual(u,Du,p), X),
+            (boundary(uh,x->∇(ph,x),mh), boundary(u,Dp,p), X),
+            (jumps(x->(pd[1](x)+pd[2](x))/2,x->(∇(pd[1],x)+∇(pd[2],x))⋅n[1](x)/2),
+                jumps(p,x->Dp(x)⋅n[1](x)), Qd),
+            (q->GT.∫(x->ph_half(x)*q(x),dΩh), q->GT.∫(x->p(x)*q(x),dΩh), Q))
+        expected = GT.assemble_vector(l_ref,Float64,space)
+        b,cache = GT.assemble_vector(l,Float64,space;execution=GT.CUDAExecution(),reuse=Val(true))
+        @test Array(b) ≈ expected rtol=1e-11
+        fill!(b,NaN)
+        @test GT.update_vector!(b,cache;parameters=()) === b
+        @test Array(b) ≈ expected rtol=1e-11
+    end
+    # Values on the device are read in place: an update uses their current values.
+    free = CuArray(GT.free_values(pd))
+    pc = GT.discrete_field(Qd,free,CuArray(GT.dirichlet_values(pd)))
+    b,cache = GT.assemble_vector(q->GT.∫(x->pc(x)*q(x),dΩ),Float64,Q;
+        execution=GT.CUDAExecution(),reuse=Val(true))
+    expected = GT.assemble_vector(q->GT.∫(x->p(x)*q(x),dΩ),Float64,Q)
+    @test Array(b) ≈ expected rtol=1e-12
+    free .*= 3
+    GT.update_vector!(b,cache;parameters=())
+    @test Array(b) ≈ 3expected rtol=1e-12
+end
+
+@testset "CUDA load vectors of several fields" begin
+    J = ForwardDiff.jacobian
+    for simplexify in (false,true)
+        mesh = sheared_mesh(2,4,simplexify)
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        dΩ,dΓ = GT.measure(Ω,4),GT.measure(Γ,4)
+        n = GT.unit_normal(mesh,1)
+        f = GT.analytical_field(x->SVector(1+x[1]*x[2],x[1]),Ω)
+        g = GT.analytical_field(x->x[1]-2x[2],Ω)
+        V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)),dirichlet_boundary=Γ)
+        Q,P,M = GT.lagrange_space(Ω,1),GT.lagrange_space(Ω,0;continuous=Val(false)),GT.lagrange_space(Γ,1)
+        S,R = GT.lagrange_space(Ω,1;tensor_size=Val((2,2))),GT.raviart_thomas_space(Ω,0)
+        dot2(f,v) = x->f(x)⋅v(x)
+        for (l,space) in (
+                (((v,q),)->GT.∫(x->f(x)⋅v(x)+g(x)*q(x)+tr(J(v,x)),dΩ), V×Q),
+                (((v,q),)->GT.∫(x->f(x)⋅v(x)+g(x)*q(x),dΩ)+GT.∫(x->g(x)*(v(x)⋅n(x))-q(x),dΓ), V×Q),
+                (((v,q,r),)->GT.∫(x->f(x)⋅v(x)+g(x)*q(x)+g(x)*r(x),dΩ), GT.cartesian_product(V,Q,Q)),
+                (((v,m),)->GT.∫(dot2(f,v),dΩ)+GT.∫(x->g(x)*m(x),dΓ), V×M),
+                (((s,v),)->GT.∫(x->g(x)*s(x)[1,2]+tr(s(x))+f(x)⋅v(x),dΩ), S×V),
+                (((r,p),)->GT.∫(x->f(x)⋅r(x)+tr(J(r,x))+g(x)*p(x),dΩ), R×P))
+            expected = GT.assemble_vector(l,Float64,space)
+            b,cache = GT.assemble_vector(l,Float64,space;execution=GT.CUDAExecution(),reuse=Val(true))
+            @test Array(b) ≈ expected rtol=1e-11
+            fill!(b,NaN)
+            GT.update_vector!(b,cache;parameters=())
+            @test Array(b) ≈ expected rtol=1e-11
+        end
+    end
+end
+
+@testset "CUDA assembly with fields as parameters" begin
+    J = ForwardDiff.jacobian
+    execution = GT.CUDAExecution()
+    mesh = sheared_mesh(2,4,false)
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΩ = GT.measure(Ω,4)
+    V = GT.lagrange_space(Ω,2;dirichlet_boundary=Γ)
+    field(s) = GT.interpolate(GT.analytical_field(x->s+x[1]*x[2]*s^2,Ω),V)
+    w1,w2,other = field(1.0),field(-2.0),GT.zero_field(Float64,GT.lagrange_space(Ω,2))
+    l(w,c) = v -> GT.∫(x->c*w(x)*v(x)+∇(w,x)⋅∇(v,x),dΩ)
+    expected(w,c) = GT.assemble_vector(l(w,c),Float64,V)
+    b,cache = GT.assemble_vector(l(w1,2.0),Float64,V;parameters=(w1,2.0),reuse=Val(true),execution)
+    @test Array(b) ≈ expected(w1,2.0)
+    @test Array(GT.update_vector!(b,cache;parameters=(w2,3.5))) ≈ expected(w2,3.5)
+    # Host values are read again in every update; device values are read in place.
+    GT.free_values(w1) .*= 3
+    GT.dirichlet_values(w1) .+= 1
+    @test Array(GT.update_vector!(b,cache;parameters=(w1,2.0))) ≈ expected(w1,2.0)
+    device = GT.discrete_field(V,CuArray(GT.free_values(w2)),CuArray(GT.dirichlet_values(w2)))
+    @test Array(GT.update_vector!(b,cache;parameters=(device,2.0))) ≈ expected(w2,2.0)
+    GT.update_vector!(b,cache;parameters=(w1,2.0))
+    @test Array(GT.free_values(device)) == GT.free_values(w2)
+    @test_throws ArgumentError GT.update_vector!(b,cache;parameters=(other,2.0))
+    @test_throws ArgumentError GT.update_vector!(b,cache;parameters=(2.0,2.0))
+    # Nonlinear problem on the device with a multi-field solution.
+    X = GT.lagrange_space(Ω,2;tensor_size=Val((2,)),dirichlet_boundary=Γ)×GT.lagrange_space(Ω,1)
+    residual(xh) = ((u,p) = xh; ((v,q),) -> GT.∫(x->J(u,x)⋅J(v,x)+(J(u,x)*u(x))⋅v(x)-p(x)*tr(J(v,x))+q(x)*tr(J(u,x)),dΩ))
+    jacobian(xh) = ((u,p) = xh; ((du,dp),(v,q)) -> GT.∫(x->J(du,x)⋅J(v,x)+(J(u,x)*du(x)+J(du,x)*u(x))⋅v(x)-
+        dp(x)*tr(J(v,x))+q(x)*tr(J(du,x)),dΩ))
+    xh = GT.zero_field(Float64,X)
+    problem = GT.PartitionedSolvers_nonlinear_problem(xh,residual,jacobian;execution)
+    x = sin.(1.0:length(GT.free_dofs(X)))
+    copyto!(GT.PS.solution(problem),x)
+    problem = GT.nonlinear_problem_update(problem)
+    @test collect(GT.free_values(xh)) == x
+    r,A = GT.PS.residual(problem),GT.PS.jacobian(problem)
+    A_cpu = GT.assemble_matrix(jacobian(xh),Float64,X,X)
+    @test r isa CuArray && A isa CUDA.CUSPARSE.CuSparseMatrixCSC
+    @test Array(r) ≈ GT.assemble_vector(residual(xh),Float64,X)
+    @test norm(SparseMatrixCSC(A)-A_cpu) < 1e-11*norm(A_cpu)
+end
+
 end # module

@@ -892,22 +892,25 @@ function term(uh::DiscreteField,opts)
     check_field_integration_domain(space_domain,domain,nothing)
     if D == d
         face_around = nothing
-        dependencies = map(leaf_term,(f,uh,domain,face,face_around))
+        dependencies = map(leaf_term,(f,uh,space,domain,face,face_around))
         DiscreteFieldTerm(dependencies)
     elseif D==d+1 && faces_around !== nothing
         # Boundary integral of a cell field: evaluate it on the cell around each face, as
         # form_argument_quantity does (faces_around(domain)[face]).
-        dependencies = map(leaf_term,(f,uh,domain,face,))
+        dependencies = map(leaf_term,(f,uh,space,domain,face,))
         the_face_around_term = RefTerm(leaf_term(faces_around),leaf_term(face))
         DiscreteFieldTerm((dependencies...,the_face_around_term))
     else
         face_around = :the_face_around
         n_faces_around = leaf_term(2) # Hard coded! But OK in practice.
-        dependencies = map(leaf_term,(f,uh,domain,face,face_around))
+        dependencies = map(leaf_term,(f,uh,space,domain,face,face_around))
         SkeletonTerm(DiscreteFieldTerm(dependencies),n_faces_around,face_around)
     end
 end
 
+# Dependencies: (f, uh, space, domain, face, face_around). The space of uh is a dependency of
+# its own: if uh is a parameter, only its values change in an update, so that the DOFs and
+# tabulations stay part of the captured data (check_field_spaces).
 struct DiscreteFieldTerm <: AbstractTerm
     dependencies
 end
@@ -921,9 +924,7 @@ function replace_dependencies(term::DiscreteFieldTerm,dependencies)
 end
 
 function replace_the_face_around(term::DiscreteFieldTerm,the_face_around)
-    (f,uh,domain,face,_) = term.dependencies
-    dependencies = (f,uh,domain,face,the_face_around)
-    DiscreteFieldTerm(dependencies)
+    DiscreteFieldTerm((Base.front(term.dependencies)...,the_face_around))
 end
 
 function optimize_CallTerm(callee::DiscreteFieldTerm,coords::CoordinateTerm)
@@ -942,9 +943,7 @@ for op in [:value,:(ForwardDiff.gradient),:(ForwardDiff.jacobian)]
         function optimize_CallTerm_LeafTerm(
                 ::typeof($op),callee::LeafTerm,v::DiscreteFieldTerm,coords::CoordinateTerm)
             (quadrature,face,point) = map(optimize,dependencies(coords))
-            (f,uh,domain,face,face_around) = dependencies(v)
-            new_deps = (callee,uh,domain,face,face_around)
-            v2 = replace_dependencies(v, new_deps)
+            v2 = replace_dependencies(v,(callee,Base.tail(dependencies(v))...))
             TabulatedTerm(v2,quadrature,point)
         end
     end
@@ -1004,7 +1003,7 @@ end
 #end
 
 function prototype_TabulatedTerm(parent::DiscreteFieldTerm,quadrature,point)
-    (f,uh,domain,face,face_around) = map(prototype,dependencies(parent))
+    (f,uh) = map(prototype,dependencies(parent))
     prototype(discrete_field_accessor(f,uh,quadrature))
 end
 
@@ -1430,62 +1429,65 @@ end
 #    :(form_argument_accessor($f,$space,$quadrature,$the_field)($face,$the_face_around)($point)($dof,$field,$face_around))
 #end
 
-function expression_TabulatedTerm(parent::DiscreteFieldTerm,quadrature,point)
-    form_arg = parent
-    (f,uh,domain,face,face_around) = map(expression,form_arg.dependencies)
-    # TODO: access it in another way, but maybe keep it later
-    :(discrete_field_accessor($f,$uh,$quadrature)($face,$face_around)($point))
-end
-
-# Lagrange fields defined on all cells of the integration mesh are lowered to
-# plain array reads (DOF table, free and Dirichlet values, reference tabulation),
-# so the generated code needs no accessor closures and can run in GPU kernels.
-# Lagrange derivatives map to the physical cell by the same linear transformation
-# for every DOF, so the transformation is applied once to the sum. Other spaces
-# (e.g. those with sign flips or Piola maps), traces, skeletons and fields on
-# subsets of the mesh keep using the accessor above.
+# A Lagrange or Raviart-Thomas field is lowered like a form argument: its coefficients at
+# the DOFs of the cell are gathered once per element (field_dof_values does not depend on
+# the point) and combined with the reference tabulation at each point. The location gives
+# the cell, the table column and the Jacobian, so traces (boundary, skeleton) and fields on
+# the integration faces (e.g. a boundary multiplier) take the same path. All of this is
+# plain array reads, which can run in GPU kernels.
 function expression_TabulatedTerm(parent::DiscreteFieldTerm,quadrature,point,Q)
-    (f,uh,domain,face,face_around) = dependencies(parent)
-    func = prototype(f)
-    uh_value = prototype(uh)
-    Q_domain = GT.domain(Q)
-    tabulated_lagrange_discrete_field(func,uh_value,face_around,Q_domain) ||
-        return expression_TabulatedTerm(parent,quadrature,point)
-    V = GT.space(uh_value)
+    (f,uh,space,domain,face,face_around) = dependencies(parent)
+    func,V,Q_domain = prototype(f),GT.space(prototype(uh)),GT.domain(Q)
+    check_discrete_field(V,Q_domain)
+    D,d = num_dims(GT.domain(V)),num_dims(Q_domain)
     mesh = GT.mesh(Q_domain)
+    if !all(n -> allequal(face_reference_id(mesh,n)),(D,d))
+        # There is no integration data for meshes with several types of cells or faces, so
+        # forms cannot be assembled on them, but fields can be plotted (`sample`). This is
+        # the only use of the accessors in generated code.
+        V isa RaviartThomasMeshSpace && throw(ArgumentError(
+            "Raviart-Thomas fields require a mesh with one type of cells and faces"))
+        return :(discrete_field_accessor($(expression(f)),$(expression(uh)),$quadrature)(
+            $(expression(face)),$(expression(face_around)))($point))
+    end
     mesh_expr = integration_mesh_expr(quadrature)
     mesh_face = integration_face_expr(quadrature,expression(face))
+    location = D == d ? FaceLocation(mesh_face) : FaceSideLocation(mesh_face,
+        integration_side_expr(D,Q_domain,quadrature,expression(face),expression(face_around)))
     uh_expr = expression(uh)
-    V_expr = :(GT.space($uh_expr))
-    tabulator_expr = :(reference_tabulator(space_integration_data($func,$V_expr,$quadrature)))
-    s = :(discrete_field_tabulated(face_dofs(DOFData($V_expr)),$mesh_face,
-        free_values($uh_expr),dirichlet_values($uh_expr),$tabulator_expr,$point))
+    V_expr = expression(space)
+    layout = field_tensor_layout(V)
+    is_tensor = layout !== nothing && has_lagrange_scalar_basis(V) && func !== ForwardDiff.gradient
+    C,N = is_tensor ? layout : (1,max_num_reference_dofs(V))
+    cell = location_cell_expr(mesh_expr,d,location)
+    values = :(field_dof_values(face_dofs(DOFData($V_expr)),$cell,
+        free_values($uh_expr),dirichlet_values($uh_expr),$(Val(C)),$(Val(N))))
+    is_piola_mapped = V isa RaviartThomasMeshSpace && is_physical_domain(GT.domain(V))
+    if is_piola_mapped
+        values = :(signed_dof_values($values,$(dof_signs_expr(V_expr)),$cell))
+    end
+    table_func = is_tensor ? :(tensor_scalar_factor($func)) : func
+    table = :(reference_tabulator(space_integration_data($table_func,$V_expr,$quadrature)))
+    s = :(field_point_value($values,$table,$(table_point_expr(Q,mesh_expr,location,point))))
+    if is_tensor && func === value && length(tensor_size(V)) > 1
+        s = :(tensor_from_components($s,$(Val(tensor_size(V))))) # e.g. a matrix-valued field
+    end
+    J = jacobian_expr(mesh,Q,mesh_expr,quadrature,location,point)
+    is_piola_mapped && return piola_expr(func,s,mesh,V,J)
     (is_reference_domain(GT.domain(V)) || func === value) && return s
-    invJ = physical_inverse_jacobian_expr(mesh,V,Q,mesh_expr,quadrature,mesh_face,point)
-    modif_expr(func,s,invJ)
+    modif_expr(func,s,inverse_jacobian_expr(J,num_ambient_dims(mesh),D))
 end
 
-function tabulated_lagrange_discrete_field(func,uh,face_around,Q_domain)
-    (func === value || func === ForwardDiff.gradient || func === ForwardDiff.jacobian) || return false
-    (face_around isa LeafTerm && prototype(face_around) === nothing) || return false
-    uh isa DiscreteField || return false
-    V = GT.space(uh)
-    V isa LagrangeMeshSpace || return false
-    num_fields(V) == 1 || return false
-    is_partitioned(GT.mesh(GT.domain(V))) && return false
-    V_domain = GT.domain(V)
-    D = num_dims(V_domain)
-    D == num_dims(Q_domain) || return false
-    mesh = GT.mesh(Q_domain)
-    GT.mesh(V_domain) === mesh || return false
-    # DOFData columns are indexed by mesh cell, as in dofs_expr.
-    faces(V_domain) == 1:num_faces(mesh,D) || return false
-    # The reference tabulation is built for one cell type (space_integration_data).
-    cell_to_rid = face_reference_id(mesh,D)
-    isempty(cell_to_rid) || all(==(first(cell_to_rid)),cell_to_rid) || return false
-    # Plain (CPU or GPU) vectors only; partitioned or blocked values use the accessor.
-    values = (free_values(uh),dirichlet_values(uh))
-    all(v -> v isa DenseVector || v isa FillArrays.AbstractFill,values)
+# The space gives the DOFs and tabulations of a field by mesh cell: its mesh can be another
+# object than the integration mesh, but must have the same cells.
+function check_discrete_field(V::AbstractSpace,Q_domain::AbstractDomain)
+    V isa CartesianProductSpace && throw(ArgumentError(
+        "a form uses the fields of a multi-field function (u,p = x), not the function itself"))
+    mesh,D = GT.mesh(Q_domain),num_dims(GT.domain(V))
+    !is_partitioned(mesh) && num_faces(GT.mesh(V),D) == num_faces(mesh,D) || throw(ArgumentError(
+        "a discrete field must be defined on the mesh of the integration domain"))
+    D-num_dims(Q_domain) in (0,1) || throw(ArgumentError(
+        "a discrete field can be integrated on the faces of its domain and on their boundary"))
 end
 
 #function expression(term::TabulatedTerm{<:DiscreteFieldTerm})

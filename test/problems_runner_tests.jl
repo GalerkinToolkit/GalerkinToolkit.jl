@@ -1,7 +1,9 @@
 module ProblemsRunnerTests
 
-using Test
+using Test, LinearAlgebra, StaticArrays
+import ForwardDiff
 import GalerkinToolkit as GT
+using GalerkinToolkit: ×
 
 function warmed_update_allocations(update!::F,output,cache) where F
     for _ in 1:3
@@ -128,6 +130,55 @@ end
 
 @testset "Public generated problem execution" begin
     public_runner_tests()
+end
+
+# A field that is a parameter: its values are read in every update, its space is fixed.
+@testset "Discrete fields as parameters" begin
+    ∇,J = ForwardDiff.gradient,ForwardDiff.jacobian
+    mesh = GT.cartesian_mesh((0,1,0,1),(4,4))
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΩ = GT.measure(Ω,4)
+    V = GT.lagrange_space(Ω,2;dirichlet_boundary=Γ)
+    field(s) = GT.interpolate(GT.analytical_field(x->s+x[1]*x[2]*s^2,Ω),V)
+    w1,w2,other = field(1.0),field(-2.0),GT.zero_field(Float64,GT.lagrange_space(Ω,2))
+    l(w,c) = v -> GT.∫(x->c*w(x)*v(x)+∇(w,x)⋅∇(v,x),dΩ)
+    a(w) = (u,v) -> GT.∫(x->w(x)^2*u(x)*v(x),dΩ)
+    X = GT.lagrange_space(Ω,2;tensor_size=Val((2,)),dirichlet_boundary=Γ)×GT.lagrange_space(Ω,1)
+    function xfield(s)
+        xh = GT.zero_field(Float64,X)
+        GT.interpolate!(GT.analytical_field(x->SVector(s*x[1]^2,x[2]-s),Ω),GT.field(xh,1))
+        GT.interpolate!(GT.analytical_field(x->s*x[1]+1,Ω),GT.field(xh,2))
+        xh
+    end
+    residual(xh) = ((u,p) = xh; ((v,q),) -> GT.∫(x->J(u,x)⋅J(v,x)+(J(u,x)*u(x))⋅v(x)-p(x)*tr(J(v,x))+q(x)*tr(J(u,x)),dΩ))
+    jacobian(xh) = ((u,p) = xh; ((du,dp),(v,q)) -> GT.∫(x->J(du,x)⋅J(v,x)+(J(u,x)*du(x)+J(du,x)*u(x))⋅v(x)-
+        dp(x)*tr(J(v,x))+q(x)*tr(J(du,x)),dΩ))
+    x1,x2 = xfield(1.0),xfield(-0.5)
+    vector(l,V;kwargs...) = GT.assemble_vector(l,Float64,V;kwargs...)
+    matrix(a,V;kwargs...) = GT.assemble_matrix(a,Float64,V,V;kwargs...)
+    for execution in (GT.SerialExecution(),GT.CPUThreadedExecution(workers=2))
+        b,cache = vector(l(w1,2.0),V;parameters=(w1,2.0),reuse=Val(true),execution)
+        @test b ≈ vector(l(w1,2.0),V)
+        @test GT.update_vector!(b,cache;parameters=(w2,3.5)) ≈ vector(l(w2,3.5),V)
+        @test_throws ArgumentError GT.update_vector!(b,cache;parameters=(other,2.0))
+        A,cache = matrix(a(w1),V;parameters=(w1,),reuse=Val(true),execution)
+        @test GT.update_matrix!(A,cache;parameters=(w2,)) ≈ matrix(a(w2),V)
+        @test_throws ArgumentError GT.update_matrix!(A,cache;parameters=(other,))
+        # The form uses the fields of the multi-field function.
+        b,cache = vector(residual(x1),X;parameters=(x1,),reuse=Val(true),execution)
+        @test GT.update_vector!(b,cache;parameters=(x2,)) ≈ vector(residual(x2),X)
+        # Solvers change the free values through the solution vector of the problem.
+        xh = xfield(1.0)
+        problem = GT.PartitionedSolvers_nonlinear_problem(xh,residual,jacobian;execution)
+        copyto!(GT.PS.solution(problem),collect(GT.free_values(x2)))
+        foreach((a,b)->copyto!(GT.dirichlet_values(a),GT.dirichlet_values(b)),GT.fields(xh),GT.fields(x2))
+        problem = GT.nonlinear_problem_update(problem)
+        @test GT.PS.residual(problem) ≈ vector(residual(x2),X)
+        @test GT.PS.jacobian(problem) ≈ matrix(jacobian(x2),X)
+    end
+    s,loops = GT.assemble_scalar(GT.∫(x->w1(x)^2,dΩ);parameters=(w1,))
+    @test GT.update_scalar(loops;parameters=(w2,)) ≈ sum(GT.∫(x->w2(x)^2,dΩ))
+    @test_throws ArgumentError GT.update_scalar(loops;parameters=(other,))
 end
 
 end

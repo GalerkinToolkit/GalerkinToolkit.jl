@@ -255,7 +255,51 @@ function check_parameter_values(parameters)
         "e.g. parameters=(c,) for c or uniform_quantity(c), or GT.parameter(c)"))
     nothing
 end
-validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
+function validate_update(execution,parameters,cache)
+    validate_parameters(execution,parameters)
+    check_field_spaces(cache.parameter_spaces,parameters)
+end
+
+# The values that replace the given parameters in the terms of a form. A form uses the
+# fields of a multi-field function (u,p = x), not the function itself.
+assembly_parameters(parameters) = parameters
+assembly_parameters(::Tuple{}) = ()
+assembly_parameters(parameters::Tuple) =
+    (parameter_values(first(parameters))...,assembly_parameters(Base.tail(parameters))...)
+parameter_values(p) = (p,)
+parameter_values(p::DiscreteField{A,<:CartesianProductSpace} where A) = fields(p)
+
+# Generated code captures the space of a field and reads only its values from the parameters.
+parameter_spaces(parameters) = ()
+parameter_spaces(parameters::Tuple) = map(p -> p isa DiscreteField ? GT.space(p) : nothing,parameters)
+
+function check_field_spaces(spaces,parameters)
+    parameters isa Tuple || return nothing
+    foreach(spaces,parameters) do space,p
+        space === nothing || (p isa DiscreteField && GT.space(p) === space) || throw(ArgumentError(
+            "a field given as a parameter must be defined on the same space object in every update"))
+    end
+end
+
+# A generated prepare function that checks the spaces of its field parameters, for the
+# assembly functions without an update cache.
+struct FieldSpacesCheck{F,S}
+    prepare::F
+    spaces::S
+end
+
+function (check::FieldSpacesCheck)(parameters...)
+    check_field_spaces(check.spaces,parameters)
+    check.prepare(parameters...)
+end
+
+check_field_spaces_at_update(prepare,parameters) = any(p -> p isa DiscreteField,parameters) ?
+    FieldSpacesCheck(prepare,parameter_spaces(parameters)) : prepare
+
+# Device storage for the values of host fields given as parameters, reused by the updates,
+# and the parameters of a kernel launch.
+parameter_buffers(::AbstractAssemblyExecution,parameters) = nothing
+launch_parameters(::AbstractAssemblyExecution,buffers,parameters) = parameters
 
 """
     AssemblyWorker(id, count, nelements, Val(distribution))
@@ -427,8 +471,9 @@ function sample!(f,vals,quadrature::AbstractQuadrature;
         parameters = (),
         reuse = isempty(parameters) ? Val(false) : Val(true),
     )
+    parameters = assembly_parameters(parameters)
     params_loop = generate_sample(f,quadrature;parameters)
-    runner = AssemblyRunner(params_loop,vals)
+    runner = AssemblyRunner(check_field_spaces_at_update(params_loop,parameters),vals)
     run_assembly!(runner,parameters)
     if val_parameter(reuse)
         vals, runner
@@ -438,7 +483,7 @@ function sample!(f,vals,quadrature::AbstractQuadrature;
 end
 
 function update_sample!(vals,runner;parameters=())
-    run_assembly!(runner,vals,parameters)
+    run_assembly!(runner,vals,assembly_parameters(parameters))
     vals
 end
 
@@ -448,11 +493,12 @@ function assemble_scalar(integral::Integral;
         reuse = isempty(parameters) ? Val(false) : Val(true),
         execution::SerialExecution = SerialExecution(),
     )
+    parameters = assembly_parameters(parameters)
     contributions = GT.contributions(integral)
     loops = map(contributions) do contribution
         init = zero(prototype(contribution))
         params_loop = generate_assemble_scalar(execution,contribution;parameters)
-        runner = ScalarAssemblyRunner(params_loop,init)
+        runner = ScalarAssemblyRunner(check_field_spaces_at_update(params_loop,parameters),init)
         run_assembly!(runner,parameters)
         runner
     end
@@ -465,6 +511,7 @@ function assemble_scalar(integral::Integral;
 end
 
 function update_scalar(loops; parameters=())
+    parameters = assembly_parameters(parameters)
     sum(loops) do runner
         run_assembly!(runner,parameters)
         runner.result
@@ -480,8 +527,9 @@ function assemble_face_contribution!(face_to_val,contribution::DomainContributio
         reuse = isempty(parameters) ? Val(false) : Val(true),
         execution::SerialExecution = SerialExecution(),
     )
+    parameters = assembly_parameters(parameters)
     params_loop = generate_assemble_face_contribution(execution,contribution;parameters)
-    runner = AssemblyRunner(params_loop,face_to_val)
+    runner = AssemblyRunner(check_field_spaces_at_update(params_loop,parameters),face_to_val)
     run_assembly!(runner,parameters)
     if val_parameter(reuse)
         face_to_val, runner
@@ -491,7 +539,7 @@ function assemble_face_contribution!(face_to_val,contribution::DomainContributio
 end
 
 function update_face_contribution!(face_to_val,runner;parameters=())
-    run_assembly!(runner,face_to_val,parameters)
+    run_assembly!(runner,face_to_val,assembly_parameters(parameters))
     face_to_val
 end
 
@@ -530,6 +578,7 @@ function assemble_vector(f,::Type{T},space;
 
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
     validate_assembly(execution)
+    parameters = assembly_parameters(parameters)
     validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg = 1
@@ -553,16 +602,19 @@ function assemble_vector(f,::Type{T},space;
     prototypes = map(i -> vector_assembly_contribution_allocation(host_alloc,i),domain_ids)
     prepares = generate_assemble_vectors(execution,contributions,space,prototypes;
         parameters,optimize_options)
+    buffers = parameter_buffers(execution,parameters)
+    arguments = launch_parameters(execution,buffers,parameters)
     loops = map(prepares,contributions,domain_ids) do prepare,contribution,i
         argument = vector_assembly_contribution_allocation(alloc,i)
         runner = assembly_runner(execution,prepare,argument,num_faces(GT.domain(contribution)))
-        run_assembly!(runner,parameters)
+        run_assembly!(runner,arguments)
         runner
     end
     b, vector_cache = compress(alloc;reuse=Val(true))
     finish_assembly!(execution)
     parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    cache = (;loops,alloc,vector_cache,execution,parameter_count)
+    cache = (;loops,alloc,vector_cache,execution,parameter_count,
+        parameter_spaces=parameter_spaces(parameters),parameter_buffers=buffers)
     if val_parameter(reuse)
         b, cache
     else
@@ -571,10 +623,12 @@ function assemble_vector(f,::Type{T},space;
 end
 
 function update_vector!(b,cache;parameters=())
-    (;loops,alloc,vector_cache,execution) = cache
+    (;loops,alloc,vector_cache,execution,parameter_buffers) = cache
+    parameters = assembly_parameters(parameters)
     validate_update(execution,parameters,cache)
+    arguments = launch_parameters(execution,parameter_buffers,parameters)
     reset!(alloc)
-    run_assembly_loops!(loops,parameters)
+    run_assembly_loops!(loops,arguments)
     compress!(alloc,b,vector_cache)
     finish_assembly!(execution)
     b
@@ -666,6 +720,7 @@ function assemble_allocated_matrix(allocate,f,::Type{T},trial_space,test_space;
     ) where T
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
     validate_assembly(execution)
+    parameters = assembly_parameters(parameters)
     validate_parameters(execution,parameters)
     threaded = assembly_uses_workers(execution)
     arg_test = 1
@@ -687,22 +742,27 @@ function assemble_allocated_matrix(allocate,f,::Type{T},trial_space,test_space;
     # One kernel per contribution, sharing a single fused initialization.
     prepares = generate_assemble_matrices(execution,contributions,trial_space,test_space,prototypes;
         parameters,optimize_options)
+    buffers = parameter_buffers(execution,parameters)
+    arguments = launch_parameters(execution,buffers,parameters)
     loops = map(prepares,domain_allocs,contributions) do prepare,domain_alloc,contribution
         runner = assembly_runner(execution,prepare,domain_alloc,num_faces(GT.domain(contribution)))
-        run_assembly!(runner,parameters)
+        run_assembly!(runner,arguments)
         runner
     end
     A, matrix_cache = compress(alloc;reuse=Val(true))
     finish_assembly!(execution)
     parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    A, (;loops,alloc,matrix_cache,execution,parameter_count)
+    A, (;loops,alloc,matrix_cache,execution,parameter_count,
+        parameter_spaces=parameter_spaces(parameters),parameter_buffers=buffers)
 end
 
 function update_matrix!(A,cache;parameters=())
-    (;loops,alloc,matrix_cache,execution) = cache
+    (;loops,alloc,matrix_cache,execution,parameter_buffers) = cache
+    parameters = assembly_parameters(parameters)
     validate_update(execution,parameters,cache)
+    arguments = launch_parameters(execution,parameter_buffers,parameters)
     reset!(alloc)
-    run_assembly_loops!(loops,parameters)
+    run_assembly_loops!(loops,arguments)
     compress!(alloc,A,matrix_cache)
     finish_assembly!(execution)
     A
@@ -820,15 +880,16 @@ end
 
 function PartitionedSolvers_nonlinear_problem(uh::DiscreteField,r,j,V=GT.space(uh);
         assembly_method = (;),
+        execution::AbstractAssemblyExecution = SerialExecution(),
         kwargs...
     )
     U = GT.space(uh)
     parameters = (uh,)
     method = vector_assembly_method(;assembly_method...)
-    x = vector_from_values(method,free_values(uh))
+    x = backend_vector(execution,vector_from_values(method,free_values(uh)))
     T = eltype(x)
-    b,residual_cache = assemble_vector(r(uh),T,V;parameters,assembly_method,kwargs...)
-    A,jacobian_cache = assemble_matrix(j(uh),T,U,V;parameters,assembly_method,kwargs...)
+    b,residual_cache = assemble_vector(r(uh),T,V;parameters,assembly_method,execution,kwargs...)
+    A,jacobian_cache = assemble_matrix(j(uh),T,U,V;parameters,assembly_method,execution,kwargs...)
     workspace = (;uh,residual_cache,jacobian_cache,assembly_method)
     PS.nonlinear_problem(nonlinear_problem_update,x,b,A,workspace)
 end

@@ -40,8 +40,8 @@ inputs for each contribution during setup, and constructs statically sized
 scratch within each GPU thread. The GPU parent allocation is uploaded once in
 element-major layout. All domain arguments share its numerical values.
 
-On update, supply the same number of parameters as during preparation. Scalars
-and explicitly adapted GPU arrays and structures are supported. The backend
+On update, supply the same number of parameters as during preparation. Scalars,
+discrete fields and explicitly adapted GPU arrays and structures are supported. The backend
 checks parameter compatibility before resetting the matrix. Scratch dimensions
 are determined during preparation. Prepared inputs are a snapshot. Rebuild the cache
 after changing CPU-side geometry, spaces, quadrature, or table contents. Matrix
@@ -50,20 +50,38 @@ launches, and compression/copies use the current task's CUDA stream, with one
 stream synchronization at the public assembly/update boundary. CPU worker-local
 allocation and its workspace factory are unchanged.
 
-Forms can use a discrete field as a coefficient, for example
+Forms can use discrete fields as coefficients, for example
 `a = (u,v) -> GT.∫(x -> uh(x)*u(x)*v(x), dΩ)`, when the field's space is a
-single-field Lagrange space on every cell of the integration mesh, and the
-cells of the mesh are all of one type. The field's
-value, gradient and Jacobian are then read from its cell DOFs, its free and
-Dirichlet values, and the reference tabulation, so these arrays become kernel
-inputs. Capture the field in the form's closure; the CUDA backend does not
-accept fields passed through `parameters`. Host value vectors are copied to the
-device once, at preparation, so later in-place changes to them are not seen by
-`update_matrix!`. Values already held in `CuArray`s are read by
-reference: change them in place (for example with `copyto!`) and call
-`update_matrix!`. Fields on spaces over a subset of the cells, multi-field
-fields, and values in other containers keep the general accessor path, which
-CUDA generation does not support.
+Lagrange or Raviart-Thomas space, on all or a part of the cells or on the integration faces (e.g. a
+boundary multiplier), and the mesh has one type of cells and faces. The fields of a
+product space (`uh,ph = xh`) can be used in the same way, and so can the traces of
+fields on boundaries and skeletons. The coefficients are gathered once per element
+from the cell DOFs and the free and Dirichlet values, and combined with the reference
+tabulation at each point. A field is zero outside the domain of its space.
+
+A field whose values change between updates, such as the current solution of a nonlinear
+problem, is a parameter:
+
+```julia
+residual(uh) = v -> GT.∫(x -> uh(x)^2*v(x), dΩ)
+b, cache = GT.assemble_vector(residual(uh), Float64, V;
+    execution=GT.CUDAExecution(), parameters=(uh,), reuse=Val(true))
+GT.update_vector!(b, cache; parameters=(wh,)) # wh is uh or another field on the same space
+```
+
+Host values are copied to device buffers of the cache once per update; `CuArray` values
+are read in place, without a copy. The element type of the values and their location (host
+or device) must not change between updates. A field of a product space is given as a whole
+(`parameters=(xh,)` for a form that uses `uh,ph = xh`). The space must be the same object
+in every update, on all backends. `PartitionedSolvers_nonlinear_problem` accepts
+`execution` and works in this way. A field that is only captured in the form's closure is
+part of the prepared inputs: host values are copied once, at preparation, so later
+in-place changes to them are not seen by an update, while `CuArray` values are read by
+reference.
+
+Raviart-Thomas spaces are supported for shape functions and fields (values and Jacobians,
+with the contravariant Piola map and the facet signs) if the cells have the dimension of
+the ambient space. Captured values can also be views of vectors.
 
 See `execution_tests.jl` for generated Poisson and mass-matrix checks. The suite
 covers CG orders 1–3 on tensor-product and simplex meshes, overlapping domains,

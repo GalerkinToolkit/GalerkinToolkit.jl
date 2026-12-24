@@ -344,6 +344,17 @@ Adapt.@adapt_structure DomainIntegrationData
 Adapt.@adapt_structure SpaceIntegrationData
 Adapt.@adapt_structure DOFData
 
+# Signs of the shape functions of a space, [local_dof,mesh_cell] (Raviart-Thomas spaces).
+struct DOFSignData{A}
+    dof_signs::A
+end
+
+DOFSignData(space::AbstractSpace) = DOFSignData(dof_signs(space))
+dof_signs(data::DOFSignData) = data.dof_signs
+Adapt.@adapt_structure DOFSignData
+
+dof_signs_expr(V_expr) = :(dof_signs(DOFSignData($V_expr)))
+
 # DOFs of the cell of `space` at mesh face `face_expr`: the face itself for interior
 # integrals, the cell on side `face_around_expr` for boundary and skeleton integrals.
 # The side cell is read with the same expression as in the geometry (jacobian_expr,
@@ -887,6 +898,11 @@ function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
     # A tuple of indices for tables with several shape dimensions (TensorDofTable).
     i_exprs = i_expr isa Tuple ? i_expr : (i_expr,)
     v_expr = :(reference_tabulator($space_data_expr)[$(i_exprs...), $point_expr])
+    if V isa RaviartThomasMeshSpace && is_physical_domain(GT.domain(V))
+        cell_expr = location_cell_expr(mesh_expr, num_dims(GT.domain(Q)), location)
+        v_expr = :($(dof_signs_expr(V_expr))[$i_expr, $cell_expr] * $v_expr)
+        return piola_expr(func, v_expr, mesh, V, jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr))
+    end
     if is_reference_domain(GT.domain(V)) || func === value ||
             (func isa TensorDofTable && table_function(func) === value) ||
             func isa TensorScalarFactor{typeof(value)}
@@ -899,6 +915,17 @@ function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
     # TODO: (can we process external functions on GPUs?)
     invJ_expr = inverse_jacobian_expr(J_expr, num_ambient_dims(mesh), num_dims(GT.domain(V)))
     modif_expr(func, v_expr, invJ_expr)
+end
+
+# Contravariant Piola map of a tabulated value or reference Jacobian of a Raviart-Thomas
+# space (see dof_signs). J/|det(J)| does not depend on the DOF.
+function piola_expr(func, v_expr, mesh, V, J_expr)
+    Di, D = num_ambient_dims(mesh), num_dims(GT.domain(V))
+    Di == D || throw(ArgumentError("Raviart-Thomas spaces require cells of the ambient dimension"))
+    map_expr = :($J_expr * inv($(change_of_measure_expr(J_expr, Di, D))))
+    func === value && return :($map_expr * $v_expr)
+    func === ForwardDiff.jacobian && return :($map_expr * $v_expr * $(inverse_jacobian_expr(J_expr, Di, D)))
+    throw(ArgumentError("Raviart-Thomas spaces support the value and the Jacobian of shape functions"))
 end
 
 function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
@@ -929,29 +956,50 @@ function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_
     throw(ArgumentError("Physical traces support value, gradient, and jacobian shape functions"))
 end
 
-# Inverse of the cell Jacobian at a quadrature point (PR 287's helper on the current location-based functions).
-function physical_inverse_jacobian_expr(mesh, V, Q, mesh_expr, Q_expr, f_expr, q_expr)
-    inverse_jacobian_expr(jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr), num_ambient_dims(mesh), num_dims(GT.domain(V)))
+# Mesh face ID of the cell (or face) that a location refers to.
+location_cell_expr(mesh_expr, d, location::FaceLocation) = location.face
+location_cell_expr(mesh_expr, d, location::FaceSideLocation) =
+    :(face_side_cells($(face_side_data_expr(mesh_expr, d)))[$(location.side), $(location.face)])
+
+# Coefficients of a discrete field at the N nodes of a cell: numbers, or SVectors of the C
+# components of a tensor-valued Lagrange field, whose DOFs are ordered (node-1)*C + component.
+# Positive DOF IDs index free values, negative ones Dirichlet values, and 0 pads faces
+# without DOFs (see DOFData), where the field is zero.
+@inline function field_dof_values(face_dofs, cell, free_values, dirichlet_values, ::Val{C}, ::Val{N}) where {C,N}
+    # Integers are converted to floating point first: promote_type(Int64,Float32) is Float32.
+    T = promote_type(float(eltype(free_values)),float(eltype(dirichlet_values)))
+    @inline function dof_value(i)
+        @inbounds dof = face_dofs[i,cell]
+        @inbounds dof > 0 ? T(free_values[dof]) : dof < 0 ? T(dirichlet_values[-dof]) : zero(T)
+    end
+    C == 1 ? SVector(ntuple(dof_value,Val(N))) :
+        SVector(ntuple(node -> SVector(ntuple(c -> dof_value((node-1)*C+c),Val(C))),Val(N)))
 end
 
-# Tabulated value (or reference derivative) of a discrete field at quadrature
-# point q of a mesh cell: the sum over the cell DOFs of the coefficient times the
-# tabulated shape function. Positive DOF IDs index free values, negative IDs
-# Dirichlet values (see DOFData). Each coefficient is multiplied by the table
-# entry as it is stored, as in the accessor path, so free and Dirichlet values of
-# different element types are not converted to a common type first. All arguments
-# are plain arrays, so the same code runs on the CPU and inside generated GPU kernels.
-@inline function discrete_field_tabulated(face_dofs, cell, free_values, dirichlet_values, tabulator, q)
-    zb = zero(eltype(tabulator))
-    s = zero(eltype(free_values)) * zb + zero(eltype(dirichlet_values)) * zb
-    for i in 1:size(face_dofs, 1)
-        dof = face_dofs[i, cell]
-        b = tabulator[i, q]
-        if dof > 0
-            s += free_values[dof] * b
-        else
-            s += dirichlet_values[-dof] * b
-        end
-    end
-    s
+# Coefficients times the signs of the shape functions of the cell.
+@inline signed_dof_values(values::SVector{N},signs,cell) where N =
+    SVector(ntuple(i -> (@inbounds values[i]*signs[i,cell]),Val(N)))
+
+# The free and Dirichlet values of a discrete field that is a parameter of a device kernel,
+# which has the space of the field in its captured data.
+struct FieldValues{A,B}
+    free_values::A
+    dirichlet_values::B
+end
+
+free_values(a::FieldValues) = a.free_values
+dirichlet_values(a::FieldValues) = a.dirichlet_values
+Adapt.@adapt_structure FieldValues
+
+@inline tensor_from_components(s,::Val{S}) where S = SArray{Tuple{S...}}(Tuple(s))
+
+# Value or reference derivative at a point: the sum over the nodes of the coefficients
+# times the tabulated scalar shape functions or their gradients.
+@inline field_term(u::Number,s) = u*s
+@inline field_term(u::StaticVector,s::Number) = u*s
+@inline field_term(u::StaticVector,g::StaticVector) = u*transpose(g)
+
+@inline @generated function field_point_value(values::SVector{N},table,point) where N
+    terms = map(node -> :(field_term(values[$node],table[$node,point])),1:N)
+    :(@inbounds $(foldl((a,b) -> :($a+$b),terms)))
 end

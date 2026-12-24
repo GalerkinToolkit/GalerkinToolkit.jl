@@ -94,4 +94,30 @@ display(x)
     end
 end
 
+@testset "Interpolation on boundary spaces" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(4,4))
+    Γ = GT.boundary(mesh)
+    dΓ = GT.measure(Γ,4)
+    V = GT.lagrange_space(Γ,2)
+    # The value type comes from a point of the mesh, not from a reference point of the space.
+    f = GT.analytical_field(x->x[1]^2-sqrt(x[2]),Γ)
+    g = GT.analytical_field(x->x[1]^2+2x[2],Γ)
+    @test eltype(GT.free_values(GT.interpolate(f,V))) == Float64
+    uh = GT.interpolate(g,V)
+    @test sum(∫(x->(uh(x)-g(x))^2,dΓ)) < 1e-20
+    Ω = GT.interior(mesh)
+    for T in (Float32,ComplexF64)
+        @test eltype(GT.free_values(GT.interpolate(GT.analytical_field(x->T(2),Ω),GT.lagrange_space(Ω,1)))) == T
+    end
+end
+
+@testset "Number of values of a discrete field" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    V = GT.lagrange_space(GT.interior(mesh),1;dirichlet_boundary=GT.boundary(mesh))
+    nfree,ndiri = GT.num_free_dofs(V),GT.num_dirichlet_dofs(V)
+    @test GT.discrete_field(V,zeros(nfree),zeros(ndiri)) isa GT.DiscreteField
+    @test_throws ArgumentError GT.discrete_field(V,zeros(nfree+1),zeros(ndiri))
+    @test_throws ArgumentError GT.discrete_field(V,zeros(nfree),zeros(ndiri-1))
+end
+
 end # module
