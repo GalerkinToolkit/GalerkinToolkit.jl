@@ -1481,11 +1481,12 @@ Base.@propagate_inbounds element_csc_add!(nzval,p,v,::Val{true}) = atomic_add!(n
 
 # Component blocks of tensor-valued fields. The DOFs of a field with C components are
 # ordered dof = (node-1)*C + component, and with element CSC the matrix templates accumulate
-# one nodes x nodes block per (test, trial) component pair. The packed entries of block
+# one nodes x nodes block per (test, trial) component pair (the vector template one vector of
+# nodes per component, a block with one column and C_j = 1). The packed entries of block
 # (ci,cj) are strided: row node i and column node j are at
 # base + 1 + (i-1)*row_stride + (j-1)*col_stride, with the component offsets in base,
 # row_stride = C_i and col_stride = C_j * (rows of the field-pair block).
-@inline function contribute_element!(malloc::MatrixAllocation,vals,field_i,field_j,
+@inline function contribute_element!(malloc::AssemblyAllocation,vals,field_i,field_j,
         face::Integer,side_i::Integer,side_j::Integer,
         component_i::Integer,component_j::Integer,ncomponents_i::Integer,ncomponents_j::Integer)
     contribute_element!(malloc.allocation,vals,field_i,field_j,face,side_i,side_j,
@@ -1605,7 +1606,7 @@ end
 @inline contribute_element_csc_block_atomic!(nzval,positions,vals,face,base,shape) =
     element_csc_scatter!(nzval,positions,vals,face,base,(1,shape[1]),Val(true))
 
-@inline function contribute_element_atomic!(malloc::MatrixAllocation,vals,field_i,field_j,
+@inline function contribute_element_atomic!(malloc::AssemblyAllocation,vals,field_i,field_j,
         face::Integer,side_i::Integer,side_j::Integer,
         component_i::Integer,component_j::Integer,ncomponents_i::Integer,ncomponents_j::Integer)
     contribute_element_atomic!(malloc.allocation,vals,field_i,field_j,face,side_i,side_j,

@@ -245,7 +245,16 @@ prepare_vector_allocation(::Union{SerialExecution,CPUThreadedExecution},allocati
 backend_vector(::AbstractAssemblyExecution,x) = x
 
 finish_assembly!(::AbstractAssemblyExecution) = nothing
-validate_parameters(::AbstractAssemblyExecution,parameters) = nothing
+validate_parameters(::AbstractAssemblyExecution,parameters) = check_parameter_values(parameters)
+
+# Parameters are recognized in a form by their value. A quantity built by uniform_quantity
+# or an operation is not a value of the form, so updates would silently ignore it.
+function check_parameter_values(parameters)
+    parameters isa Tuple && any(p -> p isa Quantity,parameters) && throw(ArgumentError(
+        "a quantity cannot be an assembly parameter: pass the value used in the form, " *
+        "e.g. parameters=(c,) for c or uniform_quantity(c), or GT.parameter(c)"))
+    nothing
+end
 validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
 
 """

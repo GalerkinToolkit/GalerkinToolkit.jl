@@ -175,4 +175,53 @@ end
         execution=GT.CUDAExecution(),assembly_method=coo)
 end
 
+@testset "CUDA indexed arguments and plain values" begin
+    omega = GT.interior(sheared_mesh(3,2,false))
+    measure = GT.measure(omega,4)
+    V = GT.lagrange_space(omega,2;tensor_size=Val((3,)))
+    jac = ForwardDiff.jacobian
+    f = GT.analytical_field(x->SVector(1+x[2],x[1]*x[3],2-x[3]),omega)
+    c,c2 = SVector(1.0,2.0,3.0),SVector(0.5,-1.0,4.0)
+    execution = GT.CUDAExecution()
+    l(v) = GT.∫(x->v(x)[2]*x[1]+f(x)[1]*jac(v,x)[1,3]+c⋅v(x)+(1+x[2])*(f(x)-c)⋅v(x),measure)
+    @test Array(GT.assemble_vector(l,Float64,V;execution)) ≈ GT.assemble_vector(l,Float64,V) rtol=1e-12
+    a(u,v) = GT.∫(x->u(x)[1]*v(x)[3]*x[2]+jac(u,x)[1,2]*(c⋅v(x)),measure)
+    @test SparseMatrixCSC(GT.assemble_matrix(a,Float64,V,V;execution)) ≈ GT.assemble_matrix(a,Float64,V,V) rtol=1e-12
+    for (parameter,parameter2) in ((c,c2),(GT.parameter(c),GT.parameter(c2)))
+        b,cache = GT.assemble_vector(v->GT.∫(x->parameter⋅v(x),measure),Float64,V;
+            execution,parameters=(parameter,),reuse=Val(true))
+        @test Array(b) ≈ GT.assemble_vector(v->GT.∫(x->c⋅v(x),measure),Float64,V) rtol=1e-12
+        GT.update_vector!(b,cache;parameters=(parameter2,))
+        @test Array(b) ≈ GT.assemble_vector(v->GT.∫(x->c2⋅v(x),measure),Float64,V) rtol=1e-12
+    end
+    q = GT.uniform_quantity(c)
+    @test_throws ArgumentError GT.assemble_vector(v->GT.∫(x->q⋅v(x),measure),Float64,V;execution,parameters=(q,))
+end
+
+@testset "CUDA components and fields without contributions" begin
+    # Element vectors of the contributing components only, with strided positions.
+    mesh = sheared_mesh(3,2,false)
+    omega = GT.interior(mesh)
+    measure = GT.measure(omega,4)
+    skeleton_measure = GT.measure(GT.skeleton(mesh),4)
+    space(k) = GT.lagrange_space(omega,k;tensor_size=Val((3,)),dirichlet_boundary=GT.boundary(mesh))
+    X = GT.cartesian_product(space(2),GT.lagrange_space(omega,1))
+    s = GT.analytical_field(x->1+x[1]*x[2],omega)
+    for (l,V) in (
+            (v->GT.∫(x->s(x)*v(x)[2],measure), space(1)), # nodes unrolled
+            (v->GT.∫(x->s(x)*v(x)[2],measure), space(2)),
+            (v->GT.∫(x->s(x)*(v(x)[1]+v(x)[2]),measure), space(2)), # one shared vector
+            (v->GT.∫(x->v(x)[1]+s(x)*v(x)[3],measure), space(3)),
+            (v->GT.∫(x->0*v(x)[1],measure), space(1)),
+            (v->GT.∫(x->v[2](x)[1]-v[1](x)[2],skeleton_measure), space(1)),
+            (((v,q),)->GT.∫(x->v(x)[3]+s(x)*q(x),measure), X),
+            (((v,q),)->GT.∫(x->s(x)*q(x),measure), X))
+        expected = GT.assemble_vector(l,Float64,V)
+        b,cache = GT.assemble_vector(l,Float64,V;execution=GT.CUDAExecution(),reuse=Val(true))
+        @test Array(b) ≈ expected rtol=1e-12
+        GT.update_vector!(b,cache)
+        @test Array(b) ≈ expected rtol=1e-12
+    end
+end
+
 end # module

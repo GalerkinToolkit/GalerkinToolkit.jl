@@ -229,6 +229,7 @@ end
 
 function GT.validate_parameters(::GT.CUDAExecution,parameters)
     parameters isa Tuple || throw(ArgumentError("CUDA assembly parameters must be a tuple"))
+    GT.check_parameter_values(parameters)
     isbitstype(typeof(CUDA.cudaconvert(parameters))) || throw(ArgumentError(
         "CUDA assembly parameters must be scalars or explicitly adapted device-compatible data"))
     nothing

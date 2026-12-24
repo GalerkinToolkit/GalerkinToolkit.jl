@@ -3292,9 +3292,10 @@ function ast_resolve_function(node)
 end
 
 
-# Element blocks of the matrix templates: arrays allocated with alloc_zeros and contributed
-# with GT.contribute_element!, directly or through a view m = GT.element_matrix(block). For
-# element CSC assembly, whose sparsity pattern does not depend on the contributions:
+# Element blocks of the assembly templates: arrays allocated with alloc_zeros and contributed
+# with GT.contribute_element!, directly or through a view m = GT.element_matrix(block) or
+# GT.element_vector(block). For dense vectors and element CSC matrices, whose sparsity
+# pattern does not depend on the contributions:
 # - blocks that no statement increments hold zeros only (e.g. the pressure-pressure block
 #   of a Stokes form) and are dropped: not allocated, cleared or contributed;
 # - blocks incremented by the same statements (same loops, indices and values, e.g. the
@@ -3307,7 +3308,7 @@ end
 # dropped or merged.
 function ast_reduce_element_blocks(ast)
     contribute_callee = ast_leaf(:(GT.contribute_element!))
-    view_callee = ast_leaf(:(GT.element_matrix))
+    view_callees = (ast_leaf(:(GT.element_matrix)),ast_leaf(:(GT.element_vector)))
     fill_callees = (ast_leaf(:fill!),ast_leaf(fill!))
     is_call_to(node,callees) = ast_is_call(node) && ast_children(node)[1] in callees
     allocated = Set()
@@ -3318,7 +3319,7 @@ function ast_reduce_element_blocks(ast)
             rhs = ast_rhs(node)
             if ast_is_alloc(rhs)
                 push!(allocated,ast_lhs(node))
-            elseif is_call_to(rhs,(view_callee,)) && length(ast_children(rhs)) == 2 &&
+            elseif is_call_to(rhs,view_callees) && length(ast_children(rhs)) == 2 &&
                     ast_is_leaf(ast_children(rhs)[2])
                 views[ast_lhs(node)] = ast_children(rhs)[2]
             end
@@ -3357,7 +3358,7 @@ function ast_reduce_element_blocks(ast)
                 # alloc_zeros(name, T, dims...) or zeros(T, dims...): the buffer name differs per block.
                 args = ast_children(rhs)
                 allocations[lhs] = args[(ast_leaf_value(args[1]) === :alloc_zeros ? 3 : 2):end]
-            elseif haskey(views,lhs) && is_call_to(rhs,(view_callee,))
+            elseif haskey(views,lhs) && is_call_to(rhs,view_callees)
                 push!(viewed,views[lhs]) # uses of the view count for its block
             else
                 push!(other,block_of(lhs))
