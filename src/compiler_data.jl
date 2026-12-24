@@ -928,3 +928,30 @@ function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_
         location::FaceSideLocation, q_expr, i_expr)
     throw(ArgumentError("Physical traces support value, gradient, and jacobian shape functions"))
 end
+
+# Inverse of the cell Jacobian at a quadrature point (PR 287's helper on the current location-based functions).
+function physical_inverse_jacobian_expr(mesh, V, Q, mesh_expr, Q_expr, f_expr, q_expr)
+    inverse_jacobian_expr(jacobian_expr(mesh, Q, mesh_expr, Q_expr, f_expr, q_expr), num_ambient_dims(mesh), num_dims(GT.domain(V)))
+end
+
+# Tabulated value (or reference derivative) of a discrete field at quadrature
+# point q of a mesh cell: the sum over the cell DOFs of the coefficient times the
+# tabulated shape function. Positive DOF IDs index free values, negative IDs
+# Dirichlet values (see DOFData). Each coefficient is multiplied by the table
+# entry as it is stored, as in the accessor path, so free and Dirichlet values of
+# different element types are not converted to a common type first. All arguments
+# are plain arrays, so the same code runs on the CPU and inside generated GPU kernels.
+@inline function discrete_field_tabulated(face_dofs, cell, free_values, dirichlet_values, tabulator, q)
+    zb = zero(eltype(tabulator))
+    s = zero(eltype(free_values)) * zb + zero(eltype(dirichlet_values)) * zb
+    for i in 1:size(face_dofs, 1)
+        dof = face_dofs[i, cell]
+        b = tabulator[i, q]
+        if dof > 0
+            s += free_values[dof] * b
+        else
+            s += dirichlet_values[-dof] * b
+        end
+    end
+    s
+end
