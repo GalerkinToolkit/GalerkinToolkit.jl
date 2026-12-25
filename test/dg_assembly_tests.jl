@@ -5,6 +5,7 @@ using LinearAlgebra
 using StaticArrays
 import ForwardDiff
 import GalerkinToolkit as GT
+using GalerkinToolkit: ×
 
 const ∇ = ForwardDiff.gradient
 
@@ -91,6 +92,81 @@ update_bytes(A,cache) = @allocated GT.update_matrix!(A,cache;parameters=())
                 @test update_bytes(A,cache) == 0
             end
         end
+    end
+end
+
+@testset "Generated DG residuals" begin
+    executions = (GT.SerialExecution(),GT.CPUThreadedExecution(workers=3))
+    jump(u,n,x) = u[2](x)*n[2](x) + u[1](x)*n[1](x)
+    mean(f,u,x) = 0.5*(f(u[1],x)+f(u[2],x))
+    # Interior penalty: the matrix of the reference times the values of the field.
+    for (D,cells,k) in ((2,(3,2),2),(3,(2,2,2),1))
+        mesh = GT.cartesian_mesh(ntuple(i->isodd(i) ? 0.0 : 1.0,2D),cells;simplexify=false)
+        mesh = GT.replace_node_coordinates(mesh,map(GT.node_coordinates(mesh)) do x
+            x + 0.05*sin(π*x[1])*sin(π*x[2])*ones(typeof(x))
+        end)
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        GT.group_interior_faces!(mesh;group_name="__INTERIOR_FACES__")
+        Λ = GT.skeleton(mesh;group_names=["__INTERIOR_FACES__"])
+        dΩ,dΓ,dΛ = GT.measure(Ω,2k),GT.measure(Γ,2k),GT.measure(Λ,2k)
+        n = GT.unit_normal(mesh,D-1)
+        h_Γ,h_Λ,γ = GT.face_diameter_field(Γ),GT.face_diameter_field(Λ),4.0*k*(k+1)
+        V = GT.lagrange_space(Ω,k;continuous=Val(false))
+        a = (u,v) -> GT.∫(x->∇(u,x)⋅∇(v,x),dΩ) +
+            GT.∫(x->(γ/h_Γ(x))*v(x)*u(x)-v(x)*n(x)⋅∇(u,x)-n(x)⋅∇(v,x)*u(x),dΓ) +
+            GT.∫(x->(γ/h_Λ(x))*jump(v,n,x)⋅jump(u,n,x)-jump(v,n,x)⋅mean(∇,u,x)-mean(∇,v,x)⋅jump(u,n,x),dΛ)
+        A = GT.assemble_matrix((u,v)->GT.∫(x->∇(u,x)⋅∇(v,x),dΩ),Float64,V,V) +
+            sipg_faces_reference(V,dΓ,GT.face_diameter(Γ),γ;skeleton=false) +
+            sipg_faces_reference(V,dΛ,GT.face_diameter(Λ),γ;skeleton=true)
+        uh,wh = map((sin,cos)) do f
+            GT.discrete_field(V,f.(1.0:GT.num_free_dofs(V)),Float64[])
+        end
+        for execution in executions
+            b,cache = GT.assemble_vector(v->a(uh,v),Float64,V;reuse=Val(true),execution,parameters=(uh,))
+            @test length(cache.loops) == 3
+            @test b ≈ A*GT.free_values(uh) rtol=1e-12
+            GT.update_vector!(b,cache;parameters=(wh,))
+            @test b ≈ A*GT.free_values(wh) rtol=1e-12
+        end
+    end
+    # Upwind advection with one value per cell: the inflow and outflow of each cell of a
+    # Cartesian mesh, with zero inflow at the boundary.
+    n1,n2 = 4,3
+    mesh = GT.cartesian_mesh((0,1,0,1),(n1,n2);simplexify=false)
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    GT.group_interior_faces!(mesh;group_name="__INTERIOR_FACES__")
+    Λ = GT.skeleton(mesh;group_names=["__INTERIOR_FACES__"])
+    dΩ,dΓ,dΛ = GT.measure(Ω,2),GT.measure(Γ,2),GT.measure(Λ,2)
+    n,β = GT.unit_normal(mesh,1),SVector(1.0,-0.4)
+    V = GT.lagrange_space(Ω,0;continuous=Val(false))
+    values = [sin(3.0*i+j) for i in 1:n1, j in 1:n2]
+    cell_dof = map(only,GT.face_dofs(V))
+    u0 = zeros(n1*n2)
+    u0[cell_dof] = vec(values)
+    uh = GT.discrete_field(V,u0,Float64[])
+    at(i,j) = i in 1:n1 && j in 1:n2 ? values[i,j] : 0.0
+    expected = zeros(n1*n2)
+    expected[cell_dof] = [(at(i,j)-at(i-1,j))*β[1]/n2 + (at(i,j+1)-at(i,j))*β[2]/n1 for i in 1:n1 for j in 1:n2][
+        vec(permutedims(reshape(1:n1*n2,n2,n1)))]
+    outflow = v -> GT.∫(x->max(β⋅n(x),0.0)*uh(x)*v(x),dΓ)
+    with_max = v -> GT.∫(x->(max(β⋅n[1](x),0)*uh[1](x)+min(β⋅n[1](x),0)*uh[2](x))*(v[1](x)-v[2](x)),dΛ)
+    with_ifelse = v -> GT.∫(x->(β⋅n[1](x))*ifelse(β⋅n[1](x) > 0,uh[1](x),uh[2](x))*(v[1](x)-v[2](x)),dΛ)
+    for flux in (with_max,with_ifelse), execution in executions
+        b = GT.assemble_vector(v->outflow(v)+flux(v),Float64,V;execution)
+        @test b ≈ expected rtol=1e-12
+    end
+    # Two fields: the matrix times the values of the fields.
+    J = ForwardDiff.jacobian
+    X = GT.lagrange_space(Ω,1;continuous=Val(false),tensor_size=Val((2,))) ×
+        GT.lagrange_space(Ω,0;continuous=Val(false))
+    d(u,x) = u[1](x)-u[2](x)
+    stokes = ((u,p),(v,q)) -> GT.∫(x->J(u,x)⋅J(v,x)-p(x)*tr(J(v,x))+q(x)*tr(J(u,x)),dΩ) +
+        GT.∫(x->10*(d(u,x)⋅d(v,x))-(mean(J,u,x)*n[1](x))⋅d(v,x)+0.5*(p[1](x)+p[2](x))*(d(v,x)⋅n[1](x)),dΛ)
+    xh = GT.zero_field(Float64,X)
+    foreach(f->GT.free_values(f) .= sin.(1:length(GT.free_values(f))),GT.fields(xh))
+    expected = GT.assemble_matrix(stokes,Float64,X,X)*collect(GT.free_values(xh))
+    for execution in executions
+        @test collect(GT.assemble_vector(v->stokes(GT.fields(xh),v),Float64,X;execution)) ≈ expected rtol=1e-12
     end
 end
 

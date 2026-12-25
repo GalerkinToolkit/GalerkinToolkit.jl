@@ -852,6 +852,18 @@ function physical_shape_function(s_ref, geometry_functions, node_x, nodes, xi0)
     x -> s_ref(inverse_phi(x))
 end
 
+# The same for a Raviart-Thomas space: with the contravariant Piola map and the sign of the
+# DOF (see dof_signs).
+function piola_shape_function(s_ref, geometry_functions, node_x, nodes, xi0, sign)
+    phi(xi) = physical_map_value(xi, geometry_functions, node_x, nodes)
+    inverse_phi = inv_map(phi, xi0)
+    function shape(x)
+        xi = inverse_phi(x)
+        J = ForwardDiff.jacobian(phi, xi)
+        (sign/abs(det(J)))*(J*s_ref(xi))
+    end
+end
+
 function evaluate_physical_shape(func, s_ref, geometry_functions, node_x,
         nodes, reference_values, point, xi0)
     s_phys = physical_shape_function(s_ref, geometry_functions, node_x, nodes, xi0)
@@ -867,7 +879,7 @@ function form_argument_function(func, shape, mask)
 end
 
 # Untabulated shape, returned as a function of reference or physical coordinates.
-# As in the tabulated overload, f_expr is a global mesh face ID.
+# As in the tabulated overload, f_expr is a global mesh face ID, of the dimension of V.
 function shape_function_expr(V, mesh_expr, V_expr, f_expr, i_expr)
     rid_expr = :(face_reference_id($V_expr)[$f_expr])
     shape_expr = :(shape_functions(reference_spaces($V_expr)[$rid_expr])[$i_expr])
@@ -880,6 +892,10 @@ function shape_function_expr(V, mesh_expr, V_expr, f_expr, i_expr)
     node_x_expr = :(node_coordinates($mesh_expr))
     nodes_expr = :(face_nodes($mesh_expr, $d)[$f_expr])
     xi0_expr = :(zero(first(node_coordinates($geometry_space_expr))))
+    if V isa RaviartThomasMeshSpace
+        sign_expr = :($(dof_signs_expr(V_expr))[$i_expr, $f_expr])
+        return :(piola_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr, $sign_expr))
+    end
     :(physical_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr))
 end
 

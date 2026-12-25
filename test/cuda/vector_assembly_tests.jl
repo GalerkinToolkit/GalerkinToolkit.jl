@@ -278,6 +278,42 @@ end
     @test Array(b) ≈ 3expected rtol=1e-12
 end
 
+# Residuals of discontinuous spaces: volume, boundary and skeleton kernels in one update. The
+# serial assembly is the reference (dg_assembly_tests.jl checks it independently).
+@testset "CUDA DG residuals" begin
+    jump(u,n,x) = u[1](x)*n[1](x)+u[2](x)*n[2](x)
+    mean(f,u,x) = 0.5*(f(u[1],x)+f(u[2],x))
+    d(u,x) = u[1](x)-u[2](x)
+    values(V,f) = f.(1.0:GT.num_free_dofs(V))
+    for (dim,simplexify,k) in ((2,false,2),(2,true,2),(3,false,1))
+        mesh = sheared_mesh(dim,3,simplexify)
+        GT.group_interior_faces!(mesh;group_name="interior faces")
+        Ω,Γ,Λ = GT.interior(mesh),GT.boundary(mesh),GT.skeleton(mesh;group_names=["interior faces"])
+        dΩ,dΓ,dΛ = GT.measure(Ω,2k),GT.measure(Γ,2k),GT.measure(Λ,2k)
+        n,h_Γ,h_Λ = GT.unit_normal(mesh,dim-1),GT.face_diameter_field(Γ),GT.face_diameter_field(Λ)
+        β = SVector(ntuple(i->isodd(i) ? 1.0 : -0.4,dim))
+        g = GT.analytical_field(x->1+x[1]-x[2]^2,Ω)
+        V = GT.lagrange_space(Ω,k;continuous=Val(false))
+        penalty(u,v) = GT.∫(x->∇(u,x)⋅∇(v,x)-g(x)*v(x),dΩ) +
+            GT.∫(x->(20/h_Γ(x))*(u(x)-g(x))*v(x)-v(x)*(n(x)⋅∇(u,x))-(n(x)⋅∇(v,x))*(u(x)-g(x)),dΓ) +
+            GT.∫(x->(20/h_Λ(x))*(jump(v,n,x)⋅jump(u,n,x))-jump(v,n,x)⋅mean(∇,u,x)-mean(∇,v,x)⋅jump(u,n,x),dΛ)
+        upwind(u,v) = GT.∫(x->-u(x)*(β⋅∇(v,x)),dΩ) + GT.∫(x->max(β⋅n(x),0.0)*u(x)*v(x),dΓ) +
+            GT.∫(x->(β⋅n[1](x))*ifelse(β⋅n[1](x) > 0,u[1](x),u[2](x))*d(v,x),dΛ)
+        for residual in (penalty,upwind)
+            uh = GT.discrete_field(V,CuArray(values(V,sin)),CUDA.zeros(Float64,0))
+            b,cache = GT.assemble_vector(v->residual(uh,v),Float64,V;
+                execution=GT.CUDAExecution(),reuse=Val(true),parameters=(uh,))
+            @test length(cache.loops) == 3
+            for f in (sin,cos)
+                host = GT.discrete_field(V,values(V,f),Float64[])
+                fill!(b,NaN)
+                GT.update_vector!(b,cache;parameters=(GT.discrete_field(V,CuArray(values(V,f)),CUDA.zeros(Float64,0)),))
+                @test Array(b) ≈ GT.assemble_vector(v->residual(host,v),Float64,V) rtol=1e-11
+            end
+        end
+    end
+end
+
 @testset "CUDA load vectors of several fields" begin
     J = ForwardDiff.jacobian
     for simplexify in (false,true)
@@ -341,13 +377,75 @@ end
     problem = GT.PartitionedSolvers_nonlinear_problem(xh,residual,jacobian;execution)
     x = sin.(1.0:length(GT.free_dofs(X)))
     copyto!(GT.PS.solution(problem),x)
+    # The Dirichlet values are read from the host field in every update; its free values
+    # belong to the solution vector on the device and are left as they are.
+    GT.dirichlet_values(GT.field(xh,1)) .= 0.5
     problem = GT.nonlinear_problem_update(problem)
-    @test collect(GT.free_values(xh)) == x
+    @test all(iszero,GT.free_values(xh))
     r,A = GT.PS.residual(problem),GT.PS.jacobian(problem)
-    A_cpu = GT.assemble_matrix(jacobian(xh),Float64,X,X)
     @test r isa CuArray && A isa CUDA.CUSPARSE.CuSparseMatrixCSC
+    @test GT.solution_field!(xh,problem) === xh
+    @test collect(GT.free_values(xh)) == x
+    A_cpu = GT.assemble_matrix(jacobian(xh),Float64,X,X)
     @test Array(r) ≈ GT.assemble_vector(residual(xh),Float64,X)
     @test norm(SparseMatrixCSC(A)-A_cpu) < 1e-11*norm(A_cpu)
+    # The values are in the parameter buffers that the matrix and the vector share.
+    (;uh,cache) = GT.PS.workspace(problem)
+    buffers = cache.vector_cache.parameter_buffers
+    @test cache.matrix_cache.parameter_buffers === buffers
+    @test all(i -> GT.free_values(GT.field(uh,i)) === buffers[i][1],1:2)
+    # A field with device values is used as it is.
+    device_values(values) = GT.BVector(map(CuArray,collect(GT.blocks(values))))
+    dxh = GT.discrete_field(X,device_values(GT.free_values(xh)),device_values(GT.dirichlet_values(xh)))
+    problem = GT.PartitionedSolvers_nonlinear_problem(dxh,residual,jacobian;execution)
+    @test GT.PS.workspace(problem).uh === dxh
+    problem = GT.PS.update(problem,solution=GT.PS.solution(problem))
+    @test Array(GT.PS.residual(problem)) ≈ Array(r)
+end
+
+@testset "CUDA joint assembly of matrix and vector" begin
+    execution = GT.CUDAExecution()
+    mesh = sheared_mesh(2,4,false)
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΩ,dΓ = GT.measure(Ω,4),GT.measure(Γ,4)
+    V = GT.lagrange_space(Ω,2;dirichlet_boundary=Γ)
+    field(s) = GT.interpolate(GT.analytical_field(x->s+x[1]*x[2]*s^2,Ω),V)
+    w1,w2 = field(1.0),field(-2.0)
+    a(w) = (u,v) -> GT.∫(x->∇(u,x)⋅∇(v,x)+3*w(x)^2*u(x)*v(x),dΩ) + GT.∫(x->u(x)*v(x),dΓ)
+    l(w) = v -> GT.∫(x->∇(w,x)⋅∇(v,x)+w(x)^3*v(x),dΩ) + GT.∫(x->w(x)*v(x),dΓ)
+    matrix(w) = GT.assemble_matrix(a(w),Float64,V,V)
+    vector(w) = GT.assemble_vector(l(w),Float64,V)
+    A,b,cache = GT.assemble_matrix_and_vector(a(w1),l(w1),Float64,V,V;
+        parameters=(w1,),reuse=Val(true),execution)
+    (;matrix_cache,vector_cache) = cache
+    check(wA,wb) = SparseMatrixCSC(A) ≈ matrix(wA) && Array(b) ≈ vector(wb)
+    @test check(w1,w1)
+    GT.update_matrix_and_vector!(A,b,cache;parameters=(w2,))
+    @test check(w2,w2)
+    GT.update_vector!(b,vector_cache;parameters=(w1,))
+    @test check(w2,w1)
+    GT.update_matrix!(A,matrix_cache;parameters=(w1,))
+    GT.update_vector!(b,vector_cache;parameters=(w2,))
+    @test check(w1,w2)
+    # The integration data of both kernels of a domain are the same device arrays.
+    device_arrays(runner) = Set(pointer(x) for x in runner.data if x isa CuArray && !isempty(x))
+    for (matrix_kernel,vector_kernel) in zip(matrix_cache.loops,vector_cache.loops)
+        @test !isempty(intersect(device_arrays(matrix_kernel),device_arrays(vector_kernel)))
+    end
+    # Tables that depend on a parameter are filled on the host in every update.
+    c1,c2 = 2.0,-0.5
+    ac(c) = (u,v) -> GT.∫(x->c*u(x)*v(x),dΩ)
+    lc(c) = v -> GT.∫(x->c*v(x),dΩ)
+    A,b,cache = GT.assemble_matrix_and_vector(ac(c1),lc(c1),Float64,V,V;
+        parameters=(c1,),reuse=Val(true),execution)
+    @test only(cache.matrix_cache.loops).refresh !== nothing
+    for c in (c2,c1)
+        GT.update_matrix_and_vector!(A,b,cache;parameters=(c,))
+        @test SparseMatrixCSC(A) ≈ GT.assemble_matrix(ac(c),Float64,V,V)
+        @test Array(b) ≈ GT.assemble_vector(lc(c),Float64,V)
+        GT.update_vector!(b,cache.vector_cache;parameters=(2c,))
+        @test Array(b) ≈ GT.assemble_vector(lc(2c),Float64,V)
+    end
 end
 
 end # module

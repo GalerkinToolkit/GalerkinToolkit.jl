@@ -35,7 +35,7 @@ end
 
 const EVALUATED_EXPRS = Dict{Tuple{Expr,Bool},Any}()
 
-# Fresh names in generated code. A code generation (generate_assemble_matrices and the other
+# Fresh names in generated code. A code generation (generate_assembly and the other
 # generate_* functions) numbers its names from 1, so the same generation gives the same
 # expression and EVALUATED_EXPRS reuses its compiled code; gensym names differ on every call.
 mutable struct CodegenNames
@@ -808,7 +808,8 @@ end
 
 function prototype(term::FormArgumentTerm)
     (f,space,domain,face,the_field,field,the_face_around,face_around) = map(prototype,dependencies(term))
-    mesh_face = first(GT.faces(domain))
+    # Any face of the dimension of the space gives the type.
+    mesh_face = first(GT.faces(term.D == num_dims(domain) ? domain : GT.domain(space)))
     rid = face_reference_id(space)[mesh_face]
     shape = first(shape_functions(reference_spaces(space)[rid]))
     if !is_reference_domain(GT.domain(space))
@@ -840,9 +841,13 @@ end
 function expression(term::FormArgumentTerm)
     (f,space,domain,face,the_field,field,the_face_around,face_around,node,component) = map(expression,term.dependencies)
     V = prototype(term.dependencies[2])
+    d = num_dims(prototype(term.dependencies[3]))
     mesh_expr = :(GT.mesh(GT.domain($space)))
     mesh_face = :(GT.faces($domain)[$face])
-    shape = shape_function_expr(V,mesh_expr,space,mesh_face,local_dof_expr(V,node,component))
+    # Boundary/skeleton: the shape functions of the cell on the selected side of the face.
+    location = term.D == d ? FaceLocation(mesh_face) : FaceSideLocation(mesh_face,the_face_around)
+    cell = location_cell_expr(mesh_expr,d,location)
+    shape = shape_function_expr(V,mesh_expr,space,cell,local_dof_expr(V,node,component))
     mask = :(($face_around == $the_face_around) & ($field == $the_field))
     :(form_argument_function($f,$shape,$mask))
 end
@@ -1860,31 +1865,33 @@ function write_assemble_scalar(contribution::DomainContribution)
 end
 
 
-function generate_assemble_vector(execution::AbstractAssemblyExecution,
-        contribution::DomainContribution,space::AbstractSpace;
-        parameters=(),optimize_options=nothing,allocation=nothing)
-    only(generate_assemble_vectors(execution,(contribution,),space,(allocation,);
-        parameters,optimize_options))
-end
-
 """
-    generate_assemble_vectors(execution, contributions, space, allocations; parameters, optimize_options)
+    generate_assembly(execution, forms; parameters)
 
-Generate one assembly kernel per contribution, with a single fused initialization
-shared by all of them (see `fuse_assembly_terms`). Returns a tuple with one
-prepare function per contribution, in order.
+Generate one assembly kernel per contribution of the given `AssemblyForm`s, with a single
+fused initialization shared by all of them (see `fuse_assembly_terms`). Returns a tuple with
+one entry per form: the tuple of the prepare functions of its contributions, in order. The
+CUDA extension adds a method for `CUDAExecution`.
 """
-function generate_assemble_vectors(execution::AbstractAssemblyExecution,
-        contributions,space::AbstractSpace,allocations;
-        parameters=(),optimize_options=nothing)
-    with_codegen_names() do
-        terms = map(contributions,allocations) do contribution,allocation
-            optimize(write_assemble_vector(contribution,space;optimize_options,allocation,
-                workspace_backend=execution))
-        end
-        fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
+function generate_assembly(execution::Union{SerialExecution,CPUThreadedExecution},forms;parameters=())
+    prepares = with_codegen_names() do
+        fuse_assembly_terms(execution,assembly_terms(forms),assembly_domains(forms),parameters;
             workspaces=assembly_uses_workers(execution))
     end
+    split_by_form(prepares,forms)
+end
+
+# The optimized terms and the domains of all contributions of the forms, in one tuple each.
+assembly_terms(forms) = tuple_vcat(map(form -> map((c,p) -> optimize(form.write(c,p)),
+    form.contributions,form.prototypes),forms)...)
+assembly_domains(forms) = tuple_vcat(map(form -> map(GT.domain,form.contributions),forms)...)
+tuple_vcat(tuples...) = foldl((a,b) -> (a...,b...),tuples;init=())
+
+# Undo the concatenation: one tuple per form.
+split_by_form(results::Tuple,::Tuple{}) = ()
+function split_by_form(results::Tuple,forms::Tuple)
+    n = length(first(forms).contributions)
+    (results[1:n],split_by_form(results[n+1:end],Base.tail(forms))...)
 end
 
 function write_assemble_vector(contribution::DomainContribution,space::AbstractSpace;
@@ -1905,33 +1912,6 @@ function write_assemble_vector(contribution::DomainContribution,space::AbstractS
         optimize_options,workspace_backend)
 end
 
-
-function generate_assemble_matrix(execution::Union{SerialExecution,CPUThreadedExecution},
-        contribution,trial_space,test_space,prototype;parameters,optimize_options)
-    only(generate_assemble_matrices(execution,(contribution,),trial_space,test_space,(prototype,);
-        parameters,optimize_options))
-end
-
-"""
-    generate_assemble_matrices(execution, contributions, trial_space, test_space, prototypes; parameters, optimize_options)
-
-Generate one assembly kernel per contribution, with a single fused initialization
-shared by all of them (see `fuse_assembly_terms`). `prototypes` holds the
-allocation argument of each contribution. Returns a tuple with one prepare
-function per contribution, in order. The CUDA extension adds a method for
-`CUDAExecution`.
-"""
-function generate_assemble_matrices(execution::Union{SerialExecution,CPUThreadedExecution},
-        contributions,trial_space,test_space,prototypes;parameters=(),optimize_options=nothing)
-    with_codegen_names() do
-        terms = map(contributions,prototypes) do contribution,prototype
-            optimize(write_assemble_matrix(contribution,trial_space,test_space;
-                optimize_options,allocation=prototype,workspace_backend=execution))
-        end
-        fuse_assembly_terms(execution,terms,map(GT.domain,contributions),parameters;
-            workspaces=assembly_uses_workers(execution))
-    end
-end
 
 function generate_assemble_matrix_impl(contribution::DomainContribution,space_trial::AbstractSpace,space_test::AbstractSpace;
         parameters=(),optimize_options=nothing,allocation=nothing,workspaces=false,workspace_backend=nothing)
@@ -2624,6 +2604,20 @@ for op in (:+,:-,:*,:/,:\,:^)
   end
 end
 
+# E.g. max(β⋅n(x),0) or ifelse(β⋅n(x) > 0,u[1](x),u[2](x)) for upwind fluxes. Not ==, which
+# must return a Bool for the objects to be used in collections.
+for op in (:max,:min,:<,:<=,:>,:>=)
+  @eval begin
+      (Base.$op)(a::AbstractQuantity,b::AbstractQuantity) = call(Base.$op,a,b)
+      (Base.$op)(a::Number,b::AbstractQuantity) = call(Base.$op,GT.uniform_quantity(a),b)
+      (Base.$op)(a::AbstractQuantity,b::Number) = call(Base.$op,a,GT.uniform_quantity(b))
+  end
+end
+
+function Base.ifelse(condition::AbstractQuantity,a,b)
+    branch(x) = x isa AbstractQuantity ? x : uniform_quantity(x)
+    call(ifelse,condition,branch(a),branch(b))
+end
 
 # LinearAlgebra
 

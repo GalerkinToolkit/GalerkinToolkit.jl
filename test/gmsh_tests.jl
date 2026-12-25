@@ -1,6 +1,8 @@
 module GmshTests
 
 import GalerkinToolkit as GT
+using Test
+using LinearAlgebra
 
 outdir = mkpath(joinpath(@__DIR__,"..","output"))
 msh =  joinpath(@__DIR__,"..","assets","quad.msh")
@@ -64,6 +66,23 @@ for dim in 2:3
     end 
 end
 
-
+# The segments of the file and the generated ones have the same reference element, which
+# integrals on boundaries and skeletons need.
+@testset "Integrals on the faces of 2D meshes" begin
+    for file in ("quad.msh","higher_order_2D.msh")
+        local mesh = GT.mesh_from_msh(joinpath(@__DIR__,"..","assets",file))
+        @test length(GT.reference_spaces(mesh,1)) == 1
+        GT.group_interior_faces!(mesh;group_name="interior faces")
+        Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+        Λ = GT.skeleton(mesh;group_names=["interior faces"])
+        dΩ,dΓ,dΛ = GT.measure(Ω,4),GT.measure(Γ,4),GT.measure(Λ,4)
+        n = GT.unit_normal(mesh,1)
+        @test sum(GT.∫(x->x⋅n(x),dΓ)) ≈ 2*sum(GT.∫(x->1.0,dΩ))
+        @test sum(GT.∫(x->norm(n[1](x)+n[2](x)),dΛ)) < 1e-8
+        V = GT.lagrange_space(Ω,1;continuous=Val(false))
+        b = GT.assemble_vector(v->GT.∫(x->v[1](x)+2*v[2](x),dΛ),Float64,V)
+        @test sum(b) ≈ 3*sum(GT.∫(x->1.0,dΛ))
+    end
+end
 
 end # module

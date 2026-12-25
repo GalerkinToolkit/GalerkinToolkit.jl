@@ -264,6 +264,17 @@ cuda_values_buffer(values) = CuArray{eltype(values)}(undef,length(values))
 cuda_device_values!(buffer,values::CUDADeviceValues) = values
 cuda_device_values!(buffer,values) = copyto!(buffer,values)
 
+# The free values are the buffers of the cache (or the values of `uh`, if they are already on
+# the device). The Dirichlet values remain those of `uh`: they are inputs, which can be
+# changed on the host between updates.
+function GT.backend_field(::GT.CUDAExecution,uh,buffers)
+    free_values = map(first,buffers)
+    any(isnothing,free_values) && return uh
+    backend_values(::GT.DiscreteField) = only(free_values)
+    backend_values(::GT.DiscreteField{A,<:GT.CartesianProductSpace} where A) = GT.BVector(collect(free_values))
+    GT.discrete_field(GT.space(uh),backend_values(uh),GT.dirichlet_values(uh))
+end
+
 function GT.validate_update(execution::GT.CUDAExecution,parameters,cache)
     GT.validate_parameters(execution,parameters)
     parameter_count = cache.parameter_count

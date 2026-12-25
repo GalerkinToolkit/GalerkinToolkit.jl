@@ -800,4 +800,49 @@ end
     end
 end
 
+# Operators that are not tabulated are evaluated on the shape functions of the cell, which on
+# a facet is the cell on the selected side.
+@testset "User-defined operators on form arguments" begin
+    warp(x) = x+0.05*sin(3x[1]+x[2])*ones(typeof(x))
+    J = ForwardDiff.jacobian
+    scaled(v,x) = 2.0*v(x)
+    slope(v,x) = ForwardDiff.gradient(v,x)[1]
+    laplacian(v,x) = tr(ForwardDiff.hessian(v,x))
+    divergence(v,x) = tr(J(v,x))
+    for simplexify in (false,true)
+        mesh = GT.cartesian_mesh((0,1,0,1),(3,3);simplexify)
+        affine = mesh
+        simplexify || (mesh = GT.replace_node_coordinates(mesh,map(warp,GT.node_coordinates(mesh))))
+        GT.group_interior_faces!(mesh;group_name="interior faces")
+        Ω,Γ,Λ = GT.interior(mesh),GT.boundary(mesh),GT.skeleton(mesh;group_names=["interior faces"])
+        dΩ,dΓ,dΛ = map(domain->GT.measure(domain,4),(Ω,Γ,Λ))
+        V = GT.lagrange_space(Ω,2;continuous=Val(false))
+        for (operator,tabulated) in ((scaled,(v,x)->2.0*v(x)),(slope,(v,x)->ForwardDiff.gradient(v,x)[1]))
+            for (l,l_ref) in (
+                    (v->GT.∫(x->GT.call(operator,v,x),dΓ), v->GT.∫(x->tabulated(v,x),dΓ)),
+                    (v->GT.∫(x->GT.call(operator,v[1],x)-3*GT.call(operator,v[2],x),dΛ),
+                        v->GT.∫(x->tabulated(v[1],x)-3*tabulated(v[2],x),dΛ)))
+                @test GT.assemble_vector(l,Float64,V) ≈ GT.assemble_vector(l_ref,Float64,V) rtol=1e-11
+            end
+            A = GT.assemble_matrix((u,v)->GT.∫(x->GT.call(operator,u[1],x)*v[2](x),dΛ),Float64,V,V)
+            @test A ≈ GT.assemble_matrix((u,v)->GT.∫(x->tabulated(u[1],x)*v[2](x),dΛ),Float64,V,V) rtol=1e-11
+        end
+        # A quadratic function is in the space, so its Laplacian (2) is exact on each side.
+        c = GT.free_values(GT.interpolate(GT.analytical_field(x->x[1]^2+3*x[1]*x[2],Ω),V))
+        area(measure) = sum(GT.∫(x->1.0,measure))
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v,x),dΩ),Float64,V) ≈ 2*area(dΩ) rtol=1e-10
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v,x),dΓ),Float64,V) ≈ 2*area(dΓ) rtol=1e-10
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v[1],x)+3*GT.call(laplacian,v[2],x),dΛ),Float64,V) ≈
+            8*area(dΛ) rtol=1e-10
+        # Raviart-Thomas: with the Piola map and the signs of the DOFs.
+        Ωa,Γa = GT.interior(affine),GT.boundary(affine)
+        dΩa,dΓa,n = GT.measure(Ωa,2),GT.measure(Γa,2),GT.unit_normal(affine,1)
+        R = GT.raviart_thomas_space(Ωa,0)
+        w = SVector(1.0,2.0)
+        b = GT.assemble_vector(v->GT.∫(x->w⋅GT.call(scaled,v,x)+GT.call(divergence,v,x),dΩa) +
+            GT.∫(x->GT.call(scaled,v,x)⋅n(x),dΓa),Float64,R)
+        @test b ≈ GT.assemble_vector(v->GT.∫(x->w⋅(2.0*v(x))+tr(J(v,x)),dΩa)+GT.∫(x->2.0*(v(x)⋅n(x)),dΓa),Float64,R) rtol=1e-11
+    end
+end
+
 end

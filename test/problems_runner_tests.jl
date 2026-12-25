@@ -181,4 +181,50 @@ end
     @test_throws ArgumentError GT.update_scalar(loops;parameters=(other,))
 end
 
+# The kernels of the matrix and the vector come from one initialization and one cache.
+@testset "Joint assembly of matrix and vector" begin
+    ∇ = ForwardDiff.gradient
+    mesh = GT.cartesian_mesh((0,1,0,1),(4,4))
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    Λ = GT.skeleton(mesh)
+    dΩ,dΓ,dΛ = GT.measure(Ω,4),GT.measure(Γ,4),GT.measure(Λ,4)
+    V = GT.lagrange_space(Ω,2;dirichlet_boundary=Γ)
+    field(s) = GT.interpolate(GT.analytical_field(x->s+x[1]*x[2]*s^2,Ω),V)
+    w1,w2,other = field(1.0),field(-2.0),GT.zero_field(Float64,GT.lagrange_space(Ω,2))
+    a(w,c) = (u,v) -> GT.∫(x->∇(u,x)⋅∇(v,x)+c*w(x)^2*u(x)*v(x),dΩ) + GT.∫(x->(u[1](x)+u[2](x))*(v[1](x)-3*v[2](x)),dΛ)
+    l(w,c) = v -> GT.∫(x->c*w(x)*v(x)+∇(w,x)⋅∇(v,x),dΩ) + GT.∫(x->w(x)*v(x),dΓ)
+    matrix(args...) = GT.assemble_matrix(a(args...),Float64,V,V)
+    vector(args...) = GT.assemble_vector(l(args...),Float64,V)
+    for execution in (GT.SerialExecution(),GT.CPUThreadedExecution(workers=2))
+        p1,p2 = (w1,2.0),(w2,3.5)
+        A,b,cache = GT.assemble_matrix_and_vector(a(p1...),l(p1...),Float64,V,V;
+            parameters=p1,reuse=Val(true),execution)
+        @test A ≈ matrix(p1...) && b ≈ vector(p1...)
+        updated = GT.update_matrix_and_vector!(A,b,cache;parameters=p2)
+        @test updated === (A,b)
+        @test A ≈ matrix(p2...) && b ≈ vector(p2...)
+        # Each part of the cache updates its output only.
+        GT.update_vector!(b,cache.vector_cache;parameters=p1)
+        @test A ≈ matrix(p2...) && b ≈ vector(p1...)
+        GT.update_matrix!(A,cache.matrix_cache;parameters=p1)
+        GT.update_vector!(b,cache.vector_cache;parameters=p2)
+        @test A ≈ matrix(p1...) && b ≈ vector(p2...)
+        @test_throws ArgumentError GT.update_matrix_and_vector!(A,b,cache;parameters=(other,2.0))
+        # The columns of the Dirichlet DOFs, and outputs without a cache.
+        A,Ad,b = GT.assemble_matrix_and_vector_with_free_and_dirichlet_columns(a(p2...),l(p2...),Float64,V,V;execution)
+        @test all(map(≈,(A,Ad),GT.assemble_matrix_with_free_and_dirichlet_columns(a(p2...),Float64,V,V)))
+        @test b ≈ vector(p2...)
+        # A form without contributions.
+        A,b,cache = GT.assemble_matrix_and_vector(a(p1...),v->0,Float64,V,V;reuse=Val(true),execution)
+        fill!(b,NaN)
+        GT.update_matrix_and_vector!(A,b,cache)
+        @test A ≈ matrix(p1...) && iszero(b)
+    end
+    # A joint update does not allocate either.
+    A,b,cache = GT.assemble_matrix_and_vector(a(w1,2.0),l(w1,2.0),Float64,V,V;reuse=Val(true))
+    update!(outputs,cache) = (GT.update_matrix_and_vector!(outputs...,cache); nothing)
+    @test warmed_update_allocations(update!,(A,b),cache) == (0,0)
+    @test_throws ArgumentError GT.assemble_matrix_and_vector(a(w1,2.0),l(w1,2.0),Float64,V,V;fastmath=true)
+end
+
 end

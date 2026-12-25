@@ -25,6 +25,7 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [weakdeps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+CUDSS = "45b445bb-4962-46a0-9369-b4df9d0f772e"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
 OrdinaryDiffEqCore = "bbf590c4-e513-4bbe-9b18-05decba2e5d8"
 SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
@@ -32,6 +33,7 @@ WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [extensions]
 GalerkinToolkitCUDAExt = "CUDA"
+GalerkinToolkitCUDSSExt = ["CUDA", "CUDSS"]
 GalerkinToolkitMakieExt = "Makie"
 GalerkinToolkitOrdinaryDiffEqCoreExt = "OrdinaryDiffEqCore"
 GalerkinToolkitSciMLBaseExt = "SciMLBase"
@@ -43,6 +45,7 @@ Adapt = "4"
 Atomix = "1.7"
 AutoHashEquals = "2"
 BlockArrays = "1"
+CUDSS = "1"
 Combinatorics = "1"
 FastGaussQuadrature = "1"
 FillArrays = "1"

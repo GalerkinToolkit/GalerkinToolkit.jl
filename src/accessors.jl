@@ -1727,13 +1727,17 @@ function inv_map(f,x0)
         tol = 1.0e-12
         J = nothing
         niters = 100
+        # The derivatives of order n converge n steps after the value.
+        extra_iters = eltype(fx) <: ForwardDiff.Dual ? 2 : 0
         for _ in 1:niters
             J = ForwardDiff.jacobian(f,x)
             Jinv = pseudo_inverse_if_not_square(J)
             dx = Jinv*(fx-f(x))
             x += dx
-            if norm(dx) < tol
-                return x
+            # Not norm(dx): it is NaN for a dual number with value 0 and nonzero derivatives.
+            if sum(abs2,dx) < tol^2
+                extra_iters == 0 && return x
+                extra_iters -= 1
             end
         end
         error("Max iterations reached")

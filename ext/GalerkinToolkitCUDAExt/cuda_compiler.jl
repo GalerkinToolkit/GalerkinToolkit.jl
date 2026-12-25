@@ -281,13 +281,7 @@ function GT.ast_assembly_workspaces(::GT.CUDAExecution,captured,parameters,kerne
     GT.ast_replace_children(captured,captured_args,host_body)
 end
 
-function GT.generate_assemble_matrix(execution::GT.CUDAExecution,contribution,trial_space,test_space,
-        prototype;parameters,optimize_options)
-    only(GT.generate_assemble_matrices(execution,(contribution,),trial_space,test_space,(prototype,);
-        parameters,optimize_options))
-end
-
-# Adapt to CuArray, uploading each host array once: kernels of one form share
+# Adapt to CuArray, uploading each host array once: kernels generated together share
 # their fused initialization, so shared integration arrays are identical objects.
 struct SharedCuArrayAdaptor
     uploads::IdDict{Any,Any}
@@ -299,19 +293,13 @@ function Adapt.adapt_storage(adaptor::SharedCuArrayAdaptor,array::AbstractArray)
     get!(() -> Adapt.adapt_storage(CuArray,array),adaptor.uploads,array)
 end
 
-function GT.generate_assemble_matrices(execution::GT.CUDAExecution,contributions,trial_space,test_space,
-        prototypes;parameters=(),optimize_options=nothing)
-    upload_cuda_programs(GT.with_codegen_names() do
-        generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
-            parameters,optimize_options)
-    end)
-end
-
-function GT.generate_assemble_vectors(execution::GT.CUDAExecution,contributions,space::GT.AbstractSpace,
-        prototypes;parameters=(),optimize_options=nothing)
-    upload_cuda_programs(GT.with_codegen_names() do
-        generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
-    end)
+function GT.generate_assembly(execution::GT.CUDAExecution,forms;parameters=())
+    foreach(form -> check_cuda_domains(form.contributions,form.fields),forms)
+    programs = GT.with_codegen_names() do
+        generate_cuda_programs(execution,GT.assembly_terms(forms),GT.assembly_domains(forms),
+            GT.tuple_vcat(map(form -> form.prototypes,forms)...),parameters)
+    end
+    GT.split_by_form(upload_cuda_programs(programs),forms)
 end
 
 function upload_cuda_programs(prepared)
@@ -352,27 +340,6 @@ function ast_cuda_contributions(node,index_type)
     GT.ast_replace_children(node,map(child->ast_cuda_contributions(child,index_type),children)...)
 end
 
-# Host-side programs (kernel and host data) of all contributions of a form, with
-# one fused initialization. Device upload happens in upload_cuda_programs.
-function generate_cuda_matrices(execution,contributions,trial_space,test_space,prototypes;
-        parameters,optimize_options)
-    check_cuda_domains(contributions,(GT.fields(trial_space)...,GT.fields(test_space)...))
-    terms = map(contributions,prototypes) do contribution,prototype
-        GT.optimize(GT.write_assemble_matrix(contribution,trial_space,test_space;
-            optimize_options,allocation=prototype,workspace_backend=execution))
-    end
-    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
-end
-
-function generate_cuda_vectors(execution,contributions,space,prototypes;parameters,optimize_options)
-    check_cuda_domains(contributions,GT.fields(space))
-    terms = map(contributions,prototypes) do contribution,prototype
-        GT.optimize(GT.write_assemble_vector(contribution,space;
-            optimize_options,allocation=prototype,workspace_backend=execution))
-    end
-    generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
-end
-
 # Single- and multi-field spaces: the kernel loops over fields (pairs) like the CPU one.
 # Volume integrals, and boundary/skeleton integrals of traces on (D-1)-faces. Checked
 # per field, since fields may live on different domains: a field on lower-dimensional
@@ -386,16 +353,18 @@ function check_cuda_domains(contributions,fields)
     end
 end
 
-function generate_cuda_programs(execution,contributions,terms,prototypes,parameters)
+# Host-side programs (kernel and host data) of the given terms, with one fused
+# initialization. Device upload happens in upload_cuda_programs.
+function generate_cuda_programs(execution,terms,domains,prototypes,parameters)
     # Bake each kernel's lookup index width before fusing the initialization.
     function lower_piece(i,lowered)
         storage = GT.element_csc_matrix_storage(prototypes[i].allocation)
         positions = GT.element_csc_single_domain_cache(storage).positions
         ast_cuda_contributions(lowered,cuda_index_type(length(positions)))
     end
-    fused,values,active = GT.fused_assembly_expression(terms,map(GT.domain,contributions),parameters;
+    fused,values,active = GT.fused_assembly_expression(terms,domains,parameters;
         workspaces=true,lowering_backend=execution,lower_piece)
-    programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in contributions]
+    programs = Any[CUDAAssemblyProgram(empty_cuda_assembly!,()) for _ in terms]
     isempty(active) && return Tuple(programs)
     for (i,(kernel,data,refresh)) in zip(active,GT.evaluate(fused,values,execution))
         programs[i] = CUDAAssemblyProgram(kernel,data,refresh)

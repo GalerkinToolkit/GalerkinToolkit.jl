@@ -99,6 +99,20 @@ function problems_tests_main()
 
     @test el2 + 1.0 ≈ 1.0
 
+    # Matrices on the host: the default solvers of PartitionedSolvers.
+    x = copy(PS.solution(s))
+    s = PS.solve(GT.default_solver(GT.PartitionedSolvers_linear_problem(uhd,a,l)))
+    @test PS.solution(s) ≈ x
+    p = GT.PartitionedSolvers_linear_problem(uhd,a,l)
+    s = PS.solve(PS.cg(p;Pl=GT.jacobi_preconditioner(p),reltol=1e-12))
+    @test PS.solution(s) ≈ x
+    uh = GT.solution_field(uhd,zero(x))
+    r = uh -> v -> GT.∫( x->∇(uh,x)⋅∇(v,x)+uh(x)^3*v(x)-(f(x)+g(x)^3)*v(x), dΩ)
+    j = uh -> (u,v) -> GT.∫( x->∇(u,x)⋅∇(v,x)+3*uh(x)^2*u(x)*v(x), dΩ)
+    p = GT.PartitionedSolvers_nonlinear_problem(uh,r,j)
+    s = PS.solve(GT.default_solver(p;residual_tol=1e-12))
+    @test PS.solution(s) ≈ x
+
 end
 
 problems_tests_main()
