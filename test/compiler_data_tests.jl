@@ -505,6 +505,192 @@ original_change_of_measure(J) = sqrt(det(transpose(J)*J))
     end
 end
 
+@testset "Tabulated Lagrange discrete fields" begin
+    ∇ = ForwardDiff.gradient
+    forms(f,gf,dμ) = (
+        (u,v)->GT.∫(x->f(x)*u(x)*v(x) + dot(gf(x),∇(u,x))*v(x),dμ),
+        v->GT.∫(x->f(x)*v(x) + dot(gf(x),∇(v,x)),dμ),
+        ()->sum(GT.∫(x->f(x)^2 + dot(gf(x),gf(x)),dμ)))
+
+    # Affine cells: an order-k Lagrange field reproduces a degree-k polynomial, so the
+    # array-read field and its physical gradient equal the analytical ones at every point.
+    for (dim,simplexify,k,T,dirichlet) in ((2,false,2,ComplexF64,false),(3,true,1,Float64,true))
+        mesh = GT.cartesian_mesh(ntuple(i->isodd(i) ? 0 : 1,2dim),ntuple(_->2,dim);simplexify)
+        mesh = GT.replace_node_coordinates(mesh,
+            [SVector{dim}(ntuple(i->1.2x[i]+0.1(sum(x)-x[i]),dim)) for x in GT.node_coordinates(mesh)])
+        Ω = GT.interior(mesh)
+        c = T <: Complex ? T(1,2) : one(T)
+        q = k == 2 ? 1.0 : 0.0
+        p = x -> c*(1 + x[1] - x[dim]/2 + q*(x[1]*x[dim] - 3x[1]^2/10))
+        gp = x -> c*SVector{dim}(ntuple(i -> i == 1 ? 1 + q*(x[dim] - 3x[1]/5) :
+            i == dim ? -1/2 + q*x[1] : 0.0,dim))
+        Pf = dirichlet ? GT.lagrange_space(Ω,k;dirichlet_boundary=GT.boundary(mesh)) :
+            GT.lagrange_space(Ω,k)
+        uh = GT.interpolate(GT.analytical_field(p,Ω),Pf)
+        @test eltype(GT.free_values(uh)) == T
+        @test (GT.num_dirichlet_dofs(Pf) > 0) == dirichlet
+        u_exact,g_exact = GT.analytical_field(p,Ω),GT.analytical_field(gp,Ω)
+        V = GT.lagrange_space(Ω,1)
+        dμ = GT.measure(Ω,2k+2)
+        a,l,s = forms(uh,x->∇(uh,x),dμ)
+        a_ref,l_ref,s_ref = forms(u_exact,g_exact,dμ)
+        @test GT.assemble_matrix(a,T,V,V) ≈ GT.assemble_matrix(a_ref,T,V,V) rtol=1e-12
+        @test GT.assemble_vector(l,T,V) ≈ GT.assemble_vector(l_ref,T,V) rtol=1e-12
+        @test s() ≈ s_ref() rtol=1e-12
+
+        # A vector-valued field that is affine in x, with a nonsymmetric Jacobian A, reproduced exactly.
+        # The contraction with a nonsymmetric C sees every entry of the Jacobian (a transposed one fails).
+        A = SMatrix{dim,dim}([i == j ? 1.0 : i < j ? 0.5i+j : -0.25j for i in 1:dim, j in 1:dim])
+        C = SMatrix{dim,dim}([i + 3j/4 for i in 1:dim, j in 1:dim])
+        @test abs(dot(c*A,C) - dot(transpose(c*A),C)) > 0.1
+        pv = x -> c*(SVector{dim}(ntuple(i->i/2,dim)) + A*x)
+        Pv = dirichlet ? GT.lagrange_space(Ω,k;tensor_size=Val((dim,)),dirichlet_boundary=GT.boundary(mesh)) :
+            GT.lagrange_space(Ω,k;tensor_size=Val((dim,)))
+        uhv = GT.interpolate(GT.analytical_field(pv,Ω),Pv)
+        κ = dot(c*A,C)
+        Cq = GT.uniform_quantity(C)
+        lv = v->GT.∫(x->dot(ForwardDiff.jacobian(uhv,x),Cq)*v(x),dμ)
+        lv_ref = v->GT.∫(x->κ*v(x),dμ)
+        @test GT.assemble_vector(lv,T,V) ≈ GT.assemble_vector(lv_ref,T,V) rtol=1e-12
+    end
+
+    # Free and Dirichlet values of different element types: converting the Int64 free values to Float32 (the
+    # promotion of the two value types) would turn 16777217 into 16777216. The integral of the field is also
+    # the sum of its mass matrix times the values. Values can be views.
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    V = GT.lagrange_space(Ω,1)
+    dμ = GT.measure(Ω,2)
+    for Pf in (GT.lagrange_space(Ω,1),GT.lagrange_space(Ω,1;dirichlet_boundary=GT.boundary(mesh)))
+        big = 16_777_217
+        free = fill(big,GT.num_free_dofs(Pf))
+        diri = fill(0.5f0,GT.num_dirichlet_dofs(Pf))
+        uh = GT.discrete_field(Pf,free,diri)
+        uv = GT.discrete_field(Pf,view(free,:),view(diri,:))
+        s = f->sum(GT.∫(x->f(x),dμ))
+        M,Md = GT.assemble_matrix_with_free_and_dirichlet_columns((u,v)->GT.∫(x->u(x)*v(x),dμ),Float64,Pf,V)
+        @test s(uh) ≈ sum(M*free)+sum(Md*diri) rtol=1e-14
+        @test s(uh) ≈ s(uv) rtol=1e-14
+        GT.num_dirichlet_dofs(Pf) == 0 && @test s(uh) ≈ big rtol=1e-14
+        a = f->((u,v)->GT.∫(x->f(x)*u(x)*v(x),dμ))
+        A = GT.assemble_matrix(a(uv),Float64,V,V)
+        @test A ≈ GT.assemble_matrix(a(uh),Float64,V,V) rtol=1e-14
+        @test sum(A) ≈ s(uh) rtol=1e-14
+    end
+
+    # Non-affine cells and a subset of the cells. The reference is the matrix of the same
+    # form with a form argument in place of the field, times the values of the field.
+    let (dim,k) = (2,2)
+        mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+        mesh = GT.replace_node_coordinates(mesh,
+            [SVector{dim}(ntuple(i->x[i]+0.08*sin(2x[mod1(i+1,dim)])+0.05*x[i]*x[mod1(i+1,dim)],dim))
+             for x in GT.node_coordinates(mesh)])
+        ncells = GT.num_faces(mesh,dim)
+        GT.group_faces(mesh,dim)["tabulated field subset"] = Int32[1,ncells÷2,ncells]
+        Ω = GT.interior(mesh)
+        Ωs = GT.interior(mesh;group_names=["tabulated field subset"])
+        dμ = GT.measure(Ωs,2k+2)
+        g = x -> 1 + x[1]^2 - x[1]*x[dim]/2 + 3sin(3x[dim])/10
+        V = GT.lagrange_space(Ω,1)
+        function reference(form,uh,V)
+            A,Ad = GT.assemble_matrix_with_free_and_dirichlet_columns(form,Float64,GT.space(uh),V)
+            A*GT.free_values(uh)+Ad*GT.dirichlet_values(uh)
+        end
+        form(u,v) = GT.∫(x->u(x)*v(x)+dot(∇(u,x),∇(v,x)),dμ)
+        Pf = GT.lagrange_space(Ω,k;dirichlet_boundary=GT.boundary(mesh))
+        uh = GT.interpolate(GT.analytical_field(g,Ω),Pf)
+        expected = reference(form,uh,V)
+        # The same field on a space over the subset.
+        us = GT.interpolate(GT.analytical_field(g,Ωs),GT.lagrange_space(Ωs,k))
+        for w in (uh,us)
+            @test GT.assemble_vector(v->form(w,v),Float64,V) ≈ expected rtol=1e-12
+        end
+        # The test functions of V add up to one: the entries of the matrix sum to ∫ uh dμ.
+        A = GT.assemble_matrix((u,v)->GT.∫(x->uh(x)*u(x)*v(x)+dot(∇(uh,x),∇(u,x))*v(x),dμ),Float64,V,V)
+        @test sum(A) ≈ sum(expected) rtol=1e-12
+        # Free values held in a Fill (dirichlet_field).
+        ud = GT.dirichlet_field(Pf,copy(GT.dirichlet_values(uh)))
+        @test !(GT.free_values(ud) isa DenseVector)
+        @test GT.assemble_vector(v->form(ud,v),Float64,V) ≈ reference(form,ud,V) rtol=1e-12
+        # Vector-valued fields: value and every entry of the Jacobian.
+        J = ForwardDiff.jacobian
+        Pv = GT.lagrange_space(Ω,k;tensor_size=Val((dim,)),dirichlet_boundary=GT.boundary(mesh))
+        uhv = GT.interpolate(GT.analytical_field(x -> SVector{dim}(ntuple(i->g(x)+i*x[i],dim)),Ω),Pv)
+        W = GT.lagrange_space(Ω,1;tensor_size=Val((dim,)))
+        vform(u,v) = GT.∫(x->u(x)⋅v(x)+J(u,x)⋅J(v,x),dμ)
+        @test GT.assemble_vector(v->vform(uhv,v),Float64,W) ≈ reference(vform,uhv,W) rtol=1e-12
+    end
+end
+
+# A mesh of a square and two triangles has no integration data, but its fields can be sampled
+# (plotted) on it.
+@testset "Sampling fields on meshes with several types of cells" begin
+    node_coordinates = [SVector(0.0,0.0),SVector(1.0,0.0),SVector(0.0,1.0),SVector(1.0,1.0),SVector(2.0,0.0),SVector(2.0,1.0)]
+    reference_spaces = ((),(),(GT.lagrange_space(GT.unit_n_cube(Val(2)),1),GT.lagrange_space(GT.unit_simplex(Val(2)),1)))
+    face_nodes = [Vector{Int32}[],Vector{Int32}[],[Int32[1,2,3,4],Int32[2,5,4],Int32[5,6,4]]]
+    mesh = GT.complexify(GT.mesh(;node_coordinates,face_nodes,reference_spaces,
+        face_reference_id=[Int32[],Int32[],Int32[1,2,2]],is_cell_complex=Val(false)))
+    Ω = GT.interior(mesh)
+    g(x) = 1+x[1]-2x[2]
+    uh = GT.interpolate(GT.analytical_field(g,Ω),GT.lagrange_space(Ω,1))
+    plt = GT.plot(Ω)
+    GT.plot!(plt,uh;label="u")
+    @test plt.node_data["u"] ≈ g.(GT.node_coordinates(plt.mesh))
+end
+
+# Fields that are not on the integration cells: traces on boundaries and skeletons, a
+# multiplier on the boundary faces and a space on a part of the cells. The fields are
+# polynomials of their spaces, so the same form with analytical fields is the reference.
+@testset "Discrete fields on faces and subdomains" begin
+    ∇,J = ForwardDiff.gradient,ForwardDiff.jacobian
+    mesh = GT.cartesian_mesh((0,1,0,1),(8,8))
+    mesh = GT.replace_node_coordinates(mesh,
+        [SVector(1.2x[1]+0.1x[2],0.1x[1]+1.2x[2]) for x in GT.node_coordinates(mesh)])
+    GT.group_faces(mesh,2)["half"] = Int32.(1:32)
+    Ω,Ωh,Γ = GT.interior(mesh),GT.interior(mesh;group_names=["half"]),GT.boundary(mesh)
+    GT.group_interior_faces!(mesh;group_name="interior faces")
+    Λ = GT.skeleton(mesh;group_names=["interior faces"])
+    dΩh,dΓ,dΛ = GT.measure(Ωh,4),GT.measure(Γ,4),GT.measure(Λ,4)
+    n = GT.unit_normal(mesh,1)
+    u_(x) = SVector(x[1]^2+x[2],x[1]*x[2]-1)
+    r_(x) = SVector(x[1],x[2]^2,x[1]-2x[2])
+    w_(x) = 1+x[1]*x[2]-x[2]^2
+    m_(x) = 1+2sum(x)
+    u,Du,w,Dw,m = map(f->GT.analytical_field(f,Ω),(u_,x->J(u_,x),w_,x->∇(w_,x),m_))
+    r,Dr = GT.analytical_field(r_,Ωh),GT.analytical_field(x->J(r_,x),Ωh)
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)))
+    W = GT.lagrange_space(Ω,2;dirichlet_boundary=Γ)
+    W0,Wd = GT.lagrange_space(Ω,2),GT.lagrange_space(Ω,2;continuous=Val(false))
+    M,R = GT.lagrange_space(Γ,1),GT.lagrange_space(Ωh,2;tensor_size=Val((3,)))
+    uh,wh,wd = GT.interpolate(u,V),GT.interpolate(w,W),GT.interpolate(w,Wd)
+    mh,rh = GT.interpolate(GT.analytical_field(m_,Γ),M),GT.interpolate(r,R)
+    # The values of a field can be views.
+    views(u) = GT.discrete_field(GT.space(u),view(GT.free_values(u),:),view(GT.dirichlet_values(u),:))
+    wh,wd,mh = views(wh),views(wd),views(mh)
+    # The second argument of each function is the derivative of the first.
+    boundary(u,Du,w,Dw,m) = ((v,q,μ),) -> GT.∫(dΓ) do x
+        (Du(x)*n(x))⋅v(x) + m(x)*(v(x)⋅n(x)) + (n(x)⋅Dw(x))*q(x) + (u(x)⋅n(x)+w(x))*μ(x)
+    end
+    jumps(mean,flux) = v -> GT.∫(x->(mean(x)+flux(x))*(v[1](x)-v[2](x)),dΛ)
+    cells(r,Dr,w) = v -> GT.∫(x->(r(x)⋅r(x)+Dr(x)[3,2]*w(x))*v(x),dΩh)
+    vectors = (
+        (boundary(uh,x->J(uh,x),wh,x->∇(wh,x),mh), boundary(u,Du,w,Dw,m), V×W0×M),
+        (jumps(x->(wd[1](x)+wd[2](x))/2,x->(∇(wd[1],x)+∇(wd[2],x))⋅n[1](x)/2),
+            jumps(w,x->Dw(x)⋅n[1](x)), Wd),
+        (cells(rh,x->J(rh,x),wh), cells(r,Dr,w), W0))
+    for (l,l_ref,X) in vectors
+        expected = GT.assemble_vector(l_ref,Float64,X)
+        for execution in (GT.SerialExecution(),GT.CPUThreadedExecution())
+            @test GT.assemble_vector(l,Float64,X;execution) ≈ expected rtol=1e-11
+        end
+    end
+    scalar(u,Du,m) = sum(GT.∫(x->(u(x)⋅n(x))^2+Du(x)[1,2]*m(x),dΓ))
+    @test scalar(uh,x->J(uh,x),mh) ≈ scalar(u,Du,m) rtol=1e-12
+    # Fields that do not belong to the integration mesh or have the wrong dimension.
+    other = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
+    @test_throws ArgumentError sum(GT.∫(x->GT.zero_field(Float64,GT.lagrange_space(other,1))(x),dΩh))
+end
+
 # Timing experiments live outside the correctness suite in an ignored local file.
 
 end # module

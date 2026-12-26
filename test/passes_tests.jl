@@ -289,6 +289,39 @@ end
     @test array_cse_contains(complete,:(value = cache[j]))
 end
 
+@testset "Array CSE does not copy table loads" begin
+    table,b = reshape(collect(1.0:10.0),5,2),collect(1.0:5.0)
+    evaluate(code) = Base.invokelatest(Core.eval(GT,:((table,b) -> $code)),table,b) # GT.alloc_zeros
+    count_allocations(node) = GT.ast_is_alloc(node) + (node isa Expr ? sum(count_allocations,node.args;init=0) : 0)
+    # The value of the first loop over i is used again in the second one. A table load is
+    # repeated; a computed value and a component of a computed vector are stored in new arrays.
+    for (first_values,second_values,is_stored) in (
+            ((:(p = table[i,point]),),(:(q = table[i,point]),),false),
+            ((:(p = b[i]*point),),(:(q = b[i]*point),),true),
+            ((:(v = SVector(b[i],b[i]*point)),:(p = v[2])),(:(w = SVector(b[i],b[i]*point)),:(q = w[2])),true))
+        original = Base.remove_linenums!(quote
+            x = zeros(Float64,5,3)
+            y = zeros(Float64,5)
+            for point in 1:2
+                for j in 1:3
+                    for i in 1:5
+                        $(first_values...)
+                        x[i,j] += p*j
+                    end
+                end
+                for i in 1:5
+                    $(second_values...)
+                    y[i] += q
+                end
+            end
+            (x,y)
+        end)
+        optimized,_ = GT.ast_array_cse(original)
+        @test evaluate(optimized) == evaluate(original)
+        @test (count_allocations(optimized) > count_allocations(original)) == is_stored
+    end
+end
+
 @testset "Array CSE dimension order" begin
     for (ni,nj) in ((27,27),(13,17))
         optimized = check_array_cse(quote
@@ -934,3 +967,170 @@ end
 end
 
 end # module PartialArrayUnrollTests
+
+module NodeLoopTests
+
+using Test
+import GalerkinToolkit as GT
+
+evaluate(code) = Base.invokelatest(Core.eval(@__MODULE__,:(() -> $code)))
+count_nodes(f,node) = f(node) + (node isa Expr ? sum(child -> count_nodes(f,child),node.args;init=0) : 0)
+count_loops(node) = count_nodes(GT.ast_is_loop,node)
+count_allocations(node) = count_nodes(GT.ast_is_alloc,node)
+
+# Two loops over 1:n (literal) with the given bodies, and statements between them.
+two_loops(first_body,second_body;between=:(c = 2.0),n=12) = Base.remove_linenums!(quote
+    a = zeros(Float64,$n)
+    b = collect(1.0:$n)
+    x = zeros(Float64,$n)
+    y = zeros(Float64,$n)
+    for i in 1:$n
+        $first_body
+    end
+    $between
+    for i in 1:$n
+        $second_body
+    end
+    (x,y)
+end)
+
+@testset "Loop fusion" begin
+    fill_array = quote
+        a[i] = 3.0*b[i]
+        x[i] += a[i]
+    end
+    for (code,nloops) in (
+            (two_loops(fill_array,:(y[i] += c*a[i])), 1),
+            (two_loops(fill_array,:(y[i] = a[i] + c);between=:(c = b[2])), 1),
+            (two_loops(fill_array,:(y[i] = b[i] + c)), 2), # possible, but saves no array
+            (two_loops(fill_array,:(y[i] += c*a[13-i])), 2), # reads another iteration
+            (two_loops(fill_array,:(y[i] += c*sum(a))), 2), # reads the whole array
+            (two_loops(fill_array,:(b[13-i] = c*a[i])), 2), # writes what the first loop reads
+            (two_loops(:(fill!(a,b[i])),:(y[i] += c*a[i])), 2), # a call writes the array
+            (two_loops(fill_array,:(y[i] = c*a[i]);between=:(c = a[2])), 2), # c depends on the first loop
+            (two_loops(fill_array,:(y[i] += c*a[i]);between=:(a[1] = c = 2.0)), 2))
+        fused = GT.ast_fuse_loops(code)
+        @test count_loops(fused) == nloops
+        @test evaluate(fused) == evaluate(code)
+    end
+    # Loops of different length, and both levels of a nest.
+    code = Base.remove_linenums!(quote
+        a = zeros(Float64,3,4)
+        x = zeros(Float64,3,4)
+        for j in 1:4
+            for i in 1:3
+                a[i,j] = i+10j
+            end
+        end
+        for j in 1:4
+            d = 2j
+            for i in 1:3
+                x[i,j] = d*a[i,j]
+            end
+            for i in 1:2
+                x[i,j] += a[i,j]
+            end
+        end
+        x
+    end)
+    fused = GT.ast_fuse_loops(code)
+    @test count_loops(fused) == 3
+    @test evaluate(fused) == evaluate(code)
+end
+
+@testset "Unrolling of the node loops" begin
+    n,m = GT.MAX_UNROLL_SIZE,GT.MAX_UNROLL_SIZE+1
+    code = Base.remove_linenums!(quote
+        nelements = 2
+        table = zeros(Float64,$n)
+        total = 0.0
+        for i in 1:$n
+            table[i] = i
+        end
+        for element in 1:nelements
+            for point in 1:2
+                for j in 1:$n
+                    s = table[j]*point
+                    for i in 1:2
+                        t = s+i
+                        total += element*t
+                    end
+                end
+                for j in 1:2
+                    for i in 1:$m
+                        total += i*j
+                    end
+                end
+            end
+        end
+        total
+    end)
+    unrolled = GT.ast_loop_unroll(code,(:point,);element=:element)
+    # Left: the table, element, point, and the short loop with the long loop inside.
+    @test count_loops(unrolled) == 5
+    @test count_nodes(node -> GT.ast_is_incremental(node),unrolled) == 2n+1
+    @test evaluate(unrolled) == evaluate(code)
+    @test count_loops(GT.ast_loop_unroll(code,();element=:element)) == 5 # point contains a long loop
+end
+
+@testset "Arrays of the node loops as scalars" begin
+    finalize = code -> GT.ast_finalize_node_loops(code,:element,(:point,))
+    form(body,n) = Base.remove_linenums!(quote
+        nelements = 2
+        total = 0.0
+        other = 0.0
+        a = zeros(Float64,$n)
+        for element in 1:nelements
+            for point in 1:3
+                $body
+            end
+        end
+        (total,other)
+    end)
+    for n in (3,20) # unrolled or not
+        # Written and read in the same iteration (after fusion).
+        code = form(:(begin
+            for i in 1:$n
+                a[i] = i*point
+                total += a[i]
+            end
+            for i in 1:$n
+                v = a[i]
+                other += element*v
+            end
+        end),n)
+        final = finalize(code)
+        @test count_allocations(final) == 0
+        @test evaluate(final) == evaluate(code)
+        # Read before it is written: the values of the previous point.
+        code = form(:(for i in 1:$n
+            total += a[i]
+            a[i] = i*point
+        end),n)
+        replaced = GT.ast_array_unroll(GT.ast_loop_unroll(code,(:point,);element=:element))
+        @test count_allocations(replaced) == 1
+        @test evaluate(replaced) == evaluate(code)
+        # Used as a whole.
+        code = form(:(begin
+            for i in 1:$n
+                a[i] = i*point
+            end
+            total += sum(a)
+        end),n)
+        final = finalize(code)
+        @test count_allocations(final) == 1
+        @test evaluate(final) == evaluate(code)
+        # An entry written twice: v keeps the first value.
+        code = form(:(for i in 1:$n
+            a[i] = i*point
+            v = a[i]
+            a[i] = 100.0
+            total += v+a[i]
+        end),n)
+        final = finalize(code)
+        @test count_allocations(final) == 0
+        @test evaluate(final) == evaluate(code)
+    end
+end
+
+end # module NodeLoopTests

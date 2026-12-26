@@ -742,6 +742,14 @@ function generate_face_vertices(
     new_dface_to_new_vertices
 end
 
+# A segment is both a simplex and a cube: e.g., gmsh gives simplices of order 1 also on the
+# boundary of quadrilaterals, whose edges are cubes.
+function same_reference_face(a,b)
+    a == b && return true
+    num_dims(domain(a)) == num_dims(domain(b)) == 1 && order(a) == order(b) &&
+        node_coordinates(a) == node_coordinates(b)
+end
+
 function generate_reference_spaces(
         n_new_dfaces,
         old_dface_to_new_dface,
@@ -763,6 +771,13 @@ function generate_reference_spaces(
             i += 1
             nrefid_to_drefrefid_to_i[nrefid][drefrefid] = i
         end
+    end
+    # The given faces take the reference face of the cell boundaries if it is the same up to
+    # the type of a segment. Integrals assume one reference face per dimension.
+    boundary_ref_dfaces = i_to_ref_dface[length(drefid_to_ref_dface)+1:end]
+    for i in 1:length(drefid_to_ref_dface)
+        j = findfirst(ref_dface->same_reference_face(ref_dface,i_to_ref_dface[i]),boundary_ref_dfaces)
+        j === nothing || (i_to_ref_dface[i] = boundary_ref_dfaces[j])
     end
     u_to_ref_dface = unique(i_to_ref_dface)
     i_to_u = indexin(i_to_ref_dface,u_to_ref_dface)

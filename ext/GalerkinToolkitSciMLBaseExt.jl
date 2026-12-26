@@ -70,13 +70,16 @@ function GT.SciMLBase_ODEProblem(interval,uh::GT.DiscreteField,m,r,j;
     kwargs...
     )
 
-    t = first(interval)
+    # The time is a parameter of the residual and the Jacobian, a float in all updates.
+    t0 = float(first(interval))
     U = GT.space(uh)
     V = U
     method = GT.vector_assembly_method(;assembly_method...)
-    x = GT.vector_from_values(method,GT.free_values(uh))
+    # The initial state: a copy, since the residual writes the current state to uh.
+    x = copy(GT.vector_from_values(method,GT.free_values(uh)))
     T = eltype(x)
-    parameters = map(GT.parameter,(uh,t))
+    parameters_at(t) = (uh,GT.parameter(t))
+    parameters = parameters_at(t0)
     b,residual_cache = GT.assemble_vector(r(parameters...),T,V;parameters,reuse=Val(true),assembly_method,kwargs...)
     A,jacobian_cache = GT.assemble_matrix(j(parameters...),T,U,V;parameters,reuse=Val(true),assembly_method,kwargs...)
     M,Md = GT.assemble_matrix_with_free_and_dirichlet_columns(m,T,U,V;assembly_method,kwargs...)
@@ -89,7 +92,7 @@ function GT.SciMLBase_ODEProblem(interval,uh::GT.DiscreteField,m,r,j;
         end
         GT.solution_field!(uh,x)
         GT.vector_from_values!(method,vxd,GT.dirichlet_values(vh))
-        GT.update_vector!(dx,residual_cache;parameters)
+        GT.update_vector!(dx,residual_cache;parameters=parameters_at(t))
         mul!(dx,Md,vxd,-1,1)
         dx
     end
@@ -99,7 +102,7 @@ function GT.SciMLBase_ODEProblem(interval,uh::GT.DiscreteField,m,r,j;
             dirichlet_dynamics!(t,uh,nothing)
         end
         GT.solution_field!(uh,x)
-        GT.update_matrix!(J,jacobian_cache;parameters)
+        GT.update_matrix!(J,jacobian_cache;parameters=parameters_at(t))
         J
     end
 

@@ -10,12 +10,12 @@ function GT.solution_field(integrator::OrdinaryDiffEqCore.ODEIntegrator;derivati
     d = GT.val_parameter(derivative)
     if d == 0
         x = integrator(t)
-        dirichlet_dynamics!(t,uh,nothing)
+        dirichlet_dynamics! === nothing || dirichlet_dynamics!(t,uh,nothing)
         GT.solution_field!(uh,x)
         uh
     elseif d == 1
         x = integrator(t,Val{1})
-        dirichlet_dynamics!(t,nothing,vh)
+        dirichlet_dynamics! === nothing || dirichlet_dynamics!(t,nothing,vh)
         GT.solution_field!(vh,x)
         vh
     else

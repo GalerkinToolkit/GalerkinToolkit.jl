@@ -103,6 +103,10 @@ function discrete_field(space::AbstractSpace,free_values)
 end
 
 function discrete_field(space::AbstractSpace,free_values,dirichlet_values)
+    # Assembly reads the values by DOF id, without bounds checks in optimized kernels.
+    length(free_values) == length(free_dofs(space)) &&
+        length(dirichlet_values) == length(dirichlet_dofs(space)) || throw(ArgumentError(
+        "a discrete field needs one value per free DOF and one per Dirichlet DOF of its space"))
     mesh = space |> GT.mesh
     DiscreteField(mesh,space,free_values,dirichlet_values)
 end
@@ -324,12 +328,14 @@ end
 
 function interpolate(f,space::AbstractSpace;free_or_dirichlet=FREE_AND_DIRICHLET)
     sigma = GT.dual_basis_quantity(space)
-    vals = sigma(f)
     index = GT.index(Val(1))
     domain = GT.domain(space)
     opts = QuantityOptions(domain,index)
-    t = term(vals,opts)
-    T = typeof(prototype(t))
+    # Type of the coefficients: apply a DOF functional to the value of f at a node of the mesh.
+    # (Its points are reference points, which have fewer coordinates on a boundary.)
+    dof,v = map(prototype,(term(sigma,opts),term(f,opts)))
+    x = first(node_coordinates(mesh(space)))
+    T = typeof(dof(_->v(x)))
     u = zero_field(T,space)
     interpolate!(f,u;free_or_dirichlet)
     u

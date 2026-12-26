@@ -168,14 +168,6 @@ function values(a::AbstractSpace,free_or_diri::FreeOrDirichlet)
     end
 end
 
-function push_forward(a::AbstractSpace,qty)
-    qty
-end
-
-function pull_back(a::AbstractSpace,qty)
-    qty
-end
-
 #function shape_function_quantity(a::AbstractSpace,dof;reference=is_reference_domain(GT.domain(a)))
 #    face_to_refid = face_reference_id(a)
 #    refid_to_reffes = reference_spaces(a)
@@ -1546,7 +1538,7 @@ function face_own_dof_permutations(fe::LagrangeFaceSpace,d)
             map(pindex_to_inodes) do inodes
                 nested = map(inodes) do inode
                     node = inode_to_node[inode]
-                    dofs = node_to_dofs[node]
+                    dofs = vec(node_to_dofs[node]) # a matrix for matrix-valued spaces
                     map(dofs) do dof
                         idof = dof_to_idof[dof]
                         @assert idof != 0
@@ -2454,90 +2446,56 @@ function replace_workspace(space::RaviartThomasMeshSpace,workspace)
     )
 end
 
-function push_forward(space::RaviartThomasMeshSpace,qty)
-    qty_flipped = flip_sign(space,qty)
+# Physical shape functions of a Raviart-Thomas space: the contravariant Piola map
+# s(x) = sign * J/|det(J)| * ŝ(x̂), which preserves the outward flux through each facet. The two
+# cells around an interior facet have opposite outward normals, so the shape functions of
+# its DOFs get opposite signs: +1 on the first cell around the facet, -1 on the second one.
+# The map is applied in generated code (piola_expr) with these signs, [local_dof,mesh_cell].
+# TODO: the Jacobian neglects the derivatives of J/|det(J)|. It is exact on affine cells, and
+# its trace (the divergence) is exact on all cells.
+function dof_signs(space::RaviartThomasMeshSpace)
     mesh = GT.mesh(space)
     D = num_dims(mesh)
-    phi = physical_map(mesh,D)
-    call(qty_flipped,phi) do q,phi
-        x->begin
-            J = ForwardDiff.jacobian(phi,x)
-            (J/change_of_measure(J))*q(x)
+    topo = topology(mesh)
+    cell_facets,facet_cells = face_incidence(topo,D,D-1),face_incidence(topo,D-1,D)
+    rid_lfacet_ldofs = map(fe -> face_own_dofs(fe,D-1),reference_spaces(space))
+    signs = ones(Int8,max_num_reference_dofs(space),num_faces(mesh,D))
+    for (cell,rid) in zip(faces(domain(space)),face_reference_id(space))
+        for (facet,ldofs) in zip(cell_facets[cell],rid_lfacet_ldofs[rid])
+            signs[ldofs,cell] .= first(facet_cells[facet]) == cell ? 1 : -1
         end
     end
+    signs
 end
 
-function pull_back(space::RaviartThomasMeshSpace,qty)
-    qty_flipped = flip_sign(space,qty)
+# The DOFs are moments of the field pulled back to the reference cell.
+function interpolate_impl!(f::AnalyticalField,u::DiscreteField,space::RaviartThomasMeshSpace,
+        free_or_diri::FreeOrDirichlet;location=1)
+    is_piecewise(f) && throw(ArgumentError("piecewise fields cannot be interpolated on Raviart-Thomas spaces yet"))
+    free_vals,diri_vals = free_values(u),dirichlet_values(u)
     mesh = GT.mesh(space)
     D = num_dims(mesh)
-    phi = physical_map(mesh,D)
-    call(qty_flipped,phi) do σ,phi
-        u -> begin
-            v = x->begin
-                J = ForwardDiff.jacobian(phi,x)
-                (J/change_of_measure(J))\u(x)
+    node_x,cell_nodes,cell_geometry_rid = node_coordinates(mesh),face_nodes(mesh,D),face_reference_id(mesh,D)
+    rid_geometry_functions = map(shape_functions,reference_spaces(mesh,D))
+    rid_dof_sigma = map(dual_basis,reference_spaces(space))
+    cell_dofs,signs = face_dofs(space),dof_signs(space)
+    for (cell,rid) in zip(faces(domain(space)),face_reference_id(space))
+        geometry_functions,nodes = rid_geometry_functions[cell_geometry_rid[cell]],cell_nodes[cell]
+        function pulled_back(x)
+            J = evaluate_physical_map(ForwardDiff.jacobian,geometry_functions,node_x,nodes,x)
+            v = f.definition(physical_map_value(x,geometry_functions,node_x,nodes))
+            change_of_measure(J)*(J\v)
+        end
+        for (ldof,dof) in enumerate(cell_dofs[cell])
+            v = signs[ldof,cell]*rid_dof_sigma[rid][ldof](pulled_back)
+            if dof > 0
+                free_or_diri != DIRICHLET && (free_vals[dof] = v)
+            else
+                free_or_diri != FREE && (diri_vals[-dof] = v)
             end
-            σ(v)
         end
     end
-end
-
-function flip_sign(space,qty)
-    D = num_dims(mesh(space))
-    quantity() do index
-        face_dof_flip = get_symbol!(index,sign_flip_accessor(space),"face_dof_flip")
-        face = face_index(index,D)
-        t = term(qty,index)
-        dof = dof_index(t)
-        expr = :($face_dof_flip($face)($dof) * $(expression(t))(x))
-        # expr = @term begin
-        #     flip = $face_dof_flip($face)($dof)
-        #     s = $(expression(t))
-        #     x->flip*s(x)
-        # end
-        expr_term(D,expr,x->1*prototype(t)(x),index)
-    end
-end
-
-function sign_flip_criterion(cell,cells)
-    if cell == cells[1]
-        1
-    else
-        -1
-    end
-end
-
-function sign_flip_accessor(space::RaviartThomasMeshSpace)
-    D = num_dims(mesh(space))
-    cell_rid = face_reference_id(space)
-    rid_fe = reference_spaces(space)
-    rid_ldof_lface = map(rid_fe) do fe
-        nldofs = num_dofs(fe)
-        ldof_lface = zeros(Int32,nldofs)
-        lface_to_ldofs = face_own_dofs(fe,D-1)
-        for (lface,ldofs) in enumerate(lface_to_ldofs)
-            ldof_lface[ldofs] .= lface
-        end
-        ldof_lface
-    end
-    topo = topology(mesh(space))
-    cell_faces = face_incidence(topo,D,D-1)
-    face_cells = face_incidence(topo,D-1,D)
-    function cell_dof_flip(cell)
-        rid = cell_rid[cell]
-        ldof_lface = rid_ldof_lface[rid]
-        lface_to_face = cell_faces[cell]
-        function dof_flip(ldof)
-            lface = ldof_lface[ldof]
-            if lface == 0
-                return 1
-            end
-            face = lface_to_face[lface]
-            cells = face_cells[face]
-            sign_flip_criterion(cell,cells)
-        end
-    end
+    u
 end
 
 function cartesian_product(spaces::AbstractSpace...)
@@ -2562,6 +2520,10 @@ end
 
 function LinearAlgebra.:×(a::AbstractSpace,b::CartesianProductSpace)
     cartesian_product(a,b.spaces...)
+end
+
+function LinearAlgebra.:×(a::CartesianProductSpace,b::CartesianProductSpace)
+    cartesian_product(a.spaces...,b.spaces...)
 end
 
 # TODO rename to components

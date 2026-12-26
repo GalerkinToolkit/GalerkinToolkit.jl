@@ -108,6 +108,38 @@ WriteVTK.paraview_collection(file,plt) do pvd
     end
 end
 
+# Time-dependent residual and Jacobian, without Dirichlet values: u' = cos(t) - c(t)*(u - sin(t))
+# with the solution sin(t).
+
+let
+    Ω = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
+    dΩ = GT.measure(Ω,2)
+    V = GT.lagrange_space(Ω,1)
+    c(t) = 1+t^2
+    m = (u,v) -> GT.∫(x->u(x)*v(x),dΩ)
+    r = (uh,t) -> v -> GT.∫(x->(GT.call(cos,t)-GT.call(c,t)*(uh(x)-GT.call(sin,t)))*v(x),dΩ)
+    j = (uh,t) -> (u,v) -> GT.∫(x->-GT.call(c,t)*u(x)*v(x),dΩ)
+    M = GT.assemble_matrix(m,Float64,V,V)
+    x = fill(0.3,size(M,1))
+    for tspan in ((0.0,1.0),(0,1))
+        prob = GT.SciMLBase_ODEProblem(tspan,GT.zero_field(Float64,V),m,r,j)
+        f,J = similar(x),copy(prob.f.jac_prototype)
+        for t in (0.0,0.7,0.2)
+            prob.f.f(f,x,prob.p,t)
+            prob.f.jac(J,x,prob.p,t)
+            @test f ≈ M*(cos(t) .- c(t)*(x .- sin(t))) atol=1e-14
+            @test J ≈ -c(t)*M
+        end
+        for _ in 1:2 # each solve starts at the initial state
+            integrator = DifferentialEquations.init(prob,DifferentialEquations.Rodas5P(autodiff=false);
+                reltol=1e-8,abstol=1e-8,save_on=false)
+            DifferentialEquations.solve!(integrator)
+            @test GT.free_values(GT.solution_field(integrator)) ≈ fill(sin(1),length(x)) atol=1e-6
+            @test GT.free_values(GT.solution_field(integrator;derivative=1)) ≈ fill(cos(1),length(x)) atol=1e-5
+        end
+    end
+end
+
 # TODO We are solving a linear ode as a nonlinear one.
 # Is it possible to solve linear ODEs as linear ODEs with DifferentialEquations?
 

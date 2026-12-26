@@ -229,9 +229,50 @@ end
 
 function GT.validate_parameters(::GT.CUDAExecution,parameters)
     parameters isa Tuple || throw(ArgumentError("CUDA assembly parameters must be a tuple"))
-    isbitstype(typeof(CUDA.cudaconvert(parameters))) || throw(ArgumentError(
-        "CUDA assembly parameters must be scalars or explicitly adapted device-compatible data"))
+    GT.check_parameter_values(parameters)
+    foreach(parameters) do p
+        if p isa GT.DiscreteField
+            all(v -> v isa Union{DenseVector,GT.FillArrays.AbstractFill},field_values(p)) || throw(ArgumentError(
+                "the values of a field given as a CUDA assembly parameter must be plain vectors"))
+        else
+            isbitstype(typeof(CUDA.cudaconvert(p))) || throw(ArgumentError(
+                "CUDA assembly parameters must be scalars, discrete fields, or explicitly adapted device-compatible data"))
+        end
+    end
     nothing
+end
+
+field_values(p::GT.DiscreteField) = (GT.free_values(p),GT.dirichlet_values(p))
+
+# The values of a field that is a parameter are read from the device at each update. Host
+# values are copied to a buffer of the cache; device values are read in place.
+GT.parameter_buffers(::GT.CUDAExecution,parameters) = map(parameters) do p
+    p isa GT.DiscreteField ? map(cuda_values_buffer,field_values(p)) : nothing
+end
+
+GT.launch_parameters(::GT.CUDAExecution,buffers,parameters) = map(cuda_field_parameter,buffers,parameters)
+
+cuda_field_parameter(::Nothing,p) = p
+cuda_field_parameter(buffers::Tuple,p::GT.DiscreteField) =
+    GT.FieldValues(map(cuda_device_values!,buffers,field_values(p))...)
+
+# The number of values cannot change between updates (check_field_spaces), and neither can
+# their element type or location, as for the parameter-dependent tables.
+const CUDADeviceValues = Union{CuArray,GT.FillArrays.AbstractFill}
+cuda_values_buffer(::CUDADeviceValues) = nothing
+cuda_values_buffer(values) = CuArray{eltype(values)}(undef,length(values))
+cuda_device_values!(buffer,values::CUDADeviceValues) = values
+cuda_device_values!(buffer,values) = copyto!(buffer,values)
+
+# The free values are the buffers of the cache (or the values of `uh`, if they are already on
+# the device). The Dirichlet values remain those of `uh`: they are inputs, which can be
+# changed on the host between updates.
+function GT.backend_field(::GT.CUDAExecution,uh,buffers)
+    free_values = map(first,buffers)
+    any(isnothing,free_values) && return uh
+    backend_values(::GT.DiscreteField) = only(free_values)
+    backend_values(::GT.DiscreteField{A,<:GT.CartesianProductSpace} where A) = GT.BVector(collect(free_values))
+    GT.discrete_field(GT.space(uh),backend_values(uh),GT.dirichlet_values(uh))
 end
 
 function GT.validate_update(execution::GT.CUDAExecution,parameters,cache)
@@ -240,7 +281,7 @@ function GT.validate_update(execution::GT.CUDAExecution,parameters,cache)
     if length(parameters) != parameter_count
         throw(ArgumentError("CUDA assembly expects $parameter_count parameters, got $(length(parameters))"))
     end
-    nothing
+    GT.check_field_spaces(cache.parameter_spaces,parameters)
 end
 
 # Reset, all contribution launches, and compression/copies use the calling task's

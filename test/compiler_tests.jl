@@ -327,6 +327,214 @@ end
     @test A ≈ expected
 end
 
+@testset "Indexed arguments and plain values" begin
+    # A form at the DOF values of g and h equals the integral of the form at g and h.
+    mesh = GT.cartesian_mesh((0,1,0,2),(3,2);simplexify=false)
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,4)
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((2,)))
+    W = GT.lagrange_space(Ω,2)
+    J,∇ = ForwardDiff.jacobian,ForwardDiff.gradient
+    f_,s_ = x->SVector(1+x[2],x[1]*x[2]),x->1+x[1]*x[2]
+    g_,h_,r_ = x->SVector(x[1]^2-x[2],3+x[1]*x[2]),x->SVector(1-x[2]^2,x[1]),x->x[1]+x[2]^2
+    f,s,g,h,r = map(q->GT.analytical_field(q,Ω),(f_,s_,g_,h_,r_))
+    c,E = SVector(2.0,-1.0),SMatrix{2,2}(1.0,2.0,0.5,3.0)
+    dofs(q,space) = GT.free_values(GT.interpolate(q,space))
+    integral(F,measure=dΩ) = sum(GT.∫(GT.analytical_field(F,Ω),measure))
+    linear = (
+        ((v,x)->v(x)[2]*s(x), x->g_(x)[2]*s_(x)),
+        ((v,x)->s(x)*v(x)[2], x->g_(x)[2]*s_(x)),
+        ((v,x)->v(x)[1]-3*v(x)[2], x->g_(x)[1]-3*g_(x)[2]),
+        ((v,x)->f(x)[1]*v(x)[1]*x[2], x->f_(x)[1]*g_(x)[1]*x[2]),
+        ((v,x)->x[1]*J(v,x)[1,2], x->x[1]*J(g_,x)[1,2]),
+        ((v,x)->J(v,x)[2]*s(x), x->J(g_,x)[2,1]*s_(x)),
+        ((v,x)->(J(v,x)+transpose(J(v,x)))[1,2]*x[2], x->(J(g_,x)[1,2]+J(g_,x)[2,1])*x[2]),
+        ((v,x)->c⋅v(x), x->c⋅g_(x)),
+        ((v,x)->v(x)⋅c+c'*v(x), x->2*(c⋅g_(x))),
+        ((v,x)->(c*s(x)+f(x)-c)⋅(E*v(x)), x->(c*s_(x)+f_(x)-c)⋅(E*g_(x))),
+        ((v,x)->(1+s(x))*(v(x)-c)[1]+(1+s(x))*c[1], x->(1+s_(x))*g_(x)[1]))
+    for (l,F) in linear
+        b = GT.assemble_vector(v->GT.∫(x->l(v,x),dΩ),Float64,V)
+        @test b⋅dofs(g,V) ≈ integral(F)
+    end
+    @test GT.assemble_vector(w->GT.∫(x->x[1]*w(x),dΩ),Float64,W)⋅dofs(r,W) ≈ integral(x->x[1]*r_(x))
+    bilinear = (
+        ((u,v,x)->u(x)[1]*v(x)[2], x->h_(x)[1]*g_(x)[2]),
+        ((u,v,x)->J(u,x)[1,2]*v(x)[1], x->J(h_,x)[1,2]*g_(x)[1]),
+        ((u,v,x)->(E*u(x))⋅v(x)+x[2]*u(x)[2]*v(x)[2], x->(E*h_(x))⋅g_(x)+x[2]*h_(x)[2]*g_(x)[2]))
+    for (a,F) in bilinear
+        A = GT.assemble_matrix((u,v)->GT.∫(x->a(u,v,x),dΩ),Float64,V,V)
+        @test dofs(g,V)⋅(A*dofs(h,V)) ≈ integral(F)
+    end
+    # Sides of a skeleton: the first index of v selects the side, not a component.
+    Λ = GT.skeleton(mesh)
+    dΛ = GT.measure(Λ,4)
+    b = GT.assemble_vector(v->GT.∫(x->v[1](x)[2]+J(v[2],x)[1,1]+x[1]*v[2](x)[1],dΛ),Float64,V)
+    gh = GT.interpolate(g,V)
+    @test b⋅GT.free_values(gh) ≈ sum(GT.∫(x->gh[1](x)[2]+J(gh[2],x)[1,1]+x[1]*gh[2](x)[1],dΛ))
+    # Only the indexed component is computed (one update for each of the 9 unrolled nodes).
+    contribution = only(GT.contributions(GT.∫(x->s(x)*GT.form_argument_quantity(V,1)(x)[2],dΩ)))
+    _,cache = GT.assemble_vector(v->GT.∫(x->s(x)*v(x)[2],dΩ),Float64,V;reuse=Val(true))
+    code = string(GT.expression(GT.optimize(GT.write_assemble_vector(contribution,V;allocation=cache.alloc))))
+    @test count("+=",code) == 9
+    @test !occursin("SVector",code)
+end
+
+@testset "Components and fields without contributions" begin
+    # Only the components that a form contributes to are accumulated and scattered: one
+    # vector per component, equal ones shared. COO assembly takes whole element vectors.
+    mesh = GT.cartesian_mesh((0,1,0,2),(3,2);simplexify=false)
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,4)
+    dΛ = GT.measure(GT.skeleton(mesh),4)
+    V = GT.lagrange_space(Ω,2;tensor_size=Val((3,)),dirichlet_boundary=GT.boundary(mesh;group_names=["1-face-1"]))
+    V4 = GT.lagrange_space(Ω,4;tensor_size=Val((3,)))
+    X = GT.cartesian_product(V,GT.lagrange_space(Ω,1))
+    s = GT.analytical_field(x->1+x[1]*x[2],Ω)
+    c = SVector(1.0,2.0,3.0)
+    coo = (;vector=GT.monolithic_assembly(GT.coo_assembly()))
+    scatter = r"contribute_element_block!\(alloc, (\w+), domain_face, (\d+), (\d+), (\d+)(?:, (\d+), (\d+))?\)"
+    # Per form: space, the (base, rows, row stride) of each scatter, number of element vectors.
+    forms = (
+        (v->GT.∫(x->s(x)*v(x)[2],dΩ), V, [(1,9,3)], 1),
+        (v->GT.∫(x->s(x)*v(x)[2],dΩ), V4, [(1,25,3)], 1), # nodes not unrolled
+        (v->GT.∫(x->v(x)[1]+s(x)*v(x)[3],dΩ), V, [(0,9,3),(2,9,3)], 2),
+        (v->GT.∫(x->s(x)*(v(x)[1]+v(x)[2]),dΩ), V, [(0,9,3),(1,9,3)], 1),
+        (v->GT.∫(x->ForwardDiff.jacobian(v,x)[3,1]*s(x),dΩ), V, [(2,9,3)], 1),
+        (v->GT.∫(x->s(x)*(c⋅v(x)),dΩ), V, [(0,27,1)], 1), # all components: one block
+        (v->GT.∫(x->0*v(x)[1],dΩ), V, [], 0),
+        (v->GT.∫(x->v[2](x)[1]-v[1](x)[2],dΛ), V, [(1,9,3),(27,9,3)], 2),
+        (((v,q),)->GT.∫(x->s(x)*v(x)[2],dΩ), X, [(1,9,3)], 1),
+        (((v,q),)->GT.∫(x->s(x)*q(x),dΩ), X, [(27,4,1)], 1),
+        (((v,q),)->GT.∫(x->v(x)[3]+s(x)*q(x),dΩ), X, [(2,9,3),(27,4,1)], 2),
+        (((v,q),)->GT.∫(x->c⋅v(x),dΩ), X, [(0,27,1)], 1))
+    for (l,space,blocks,nvectors) in forms
+        expected = GT.assemble_vector(l,Float64,space;assembly_method=coo)
+        b,cache = GT.assemble_vector(l,Float64,space;reuse=Val(true))
+        @test b ≈ expected atol=1e-14
+        @test GT.update_vector!(b,cache) ≈ expected atol=1e-14
+        argument = GT.form_argument_quantity(space,1)
+        contribution = only(GT.contributions(l(argument)))
+        term = GT.optimize(GT.write_assemble_vector(contribution,space;allocation=cache.alloc))
+        code = string(Base.remove_linenums!(GT.expression(term)))
+        calls = collect(eachmatch(scatter,code))
+        numbers(m) = map(i->m[i] === nothing ? 1 : parse(Int,m[i]),(2,3,5))
+        @test map(numbers,calls) == blocks
+        @test count("contribute_element",code) == length(blocks)
+        @test length(unique(m[1] for m in calls)) == nvectors
+        @test count("fill!",code) == nvectors
+    end
+    for (l,space) in forms[[2,8,11]] # nodes not unrolled, two sides, two fields
+        @test GT.assemble_vector(l,Float64,space;execution=GT.CPUThreadedExecution()) ≈
+            GT.assemble_vector(l,Float64,space;assembly_method=coo) atol=1e-14
+    end
+end
+
+@testset "Tables are reused only once filled" begin
+    # The table of the shape functions for all points is filled in a node loop around the node
+    # loop of the products: there, the products read the shape functions of all nodes, which are
+    # not in this table yet. Nodes unrolled (k=2) and not (k=3).
+    Ω = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
+    E = SMatrix{2,2}(1.0,2.0,0.5,3.0)
+    for k in (2,3)
+        dΩ = GT.measure(Ω,2k)
+        V = GT.lagrange_space(Ω,k;tensor_size=Val((2,)))
+        a(u,v,x) = (E*u(x))⋅v(x)
+        b(u,v,x) = x[2]*u(x)[2]*v(x)[2]
+        assemble(f) = GT.assemble_matrix((u,v)->GT.∫(x->f(u,v,x),dΩ),Float64,V,V)
+        @test assemble((u,v,x)->a(u,v,x)+b(u,v,x)) ≈ assemble(a)+assemble(b)
+    end
+end
+
+@testset "Tables shared by equal spaces" begin
+    # Spaces created separately, also with other DOF numberings, use one table if their shape
+    # functions are equal.
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,3))
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΩ,dΓ = GT.measure(Ω,4),GT.measure(Γ,4)
+    space(k=2;kwargs...) = GT.lagrange_space(Ω,k;kwargs...)
+    V = space()
+    f = GT.analytical_field(x->1+x[1]*x[2],Ω)
+    ∇ = ForwardDiff.gradient
+    l((v,w)) = GT.∫(x->f(x)*v(x)+x⋅∇(w,x),dΩ) + GT.∫(x->v(x)-w(x),dΓ)
+    a((u,p),(v,q)) = GT.∫(x->∇(u,x)⋅∇(v,x)+p(x)*v(x)-f(x)*p(x)*q(x),dΩ) + GT.∫(x->u(x)*q(x),dΓ)
+    count_tables(V) = begin
+        integral = l(GT.form_argument_quantity(V,1))
+        terms = map(c -> GT.optimize(GT.write_assemble_vector(c,V)),GT.contributions(integral))
+        spaces = Base.IdSet{Any}()
+        visit(t) = t isa GT.FormArgumentTerm ? push!(spaces,GT.value(GT.dependencies(t)[2])) : foreach(visit,GT.dependencies(t))
+        foreach(visit,GT.share_form_argument_spaces(terms))
+        length(spaces)
+    end
+    for (W,ntables) in ((V,1),(space(),1),(space(;dirichlet_boundary=Γ),1),(space(;continuous=Val(false)),1),(space(1),2),
+            (GT.lagrange_space(GT.interior(mesh),2),1),(space(2;space_type=Val(:P)),2))
+        X = V×W
+        @test count_tables(X) == ntables
+        # The blocks of the product space are those of the form with one space at a time.
+        b = GT.assemble_vector(l,Float64,X)
+        @test b ≈ vcat(GT.assemble_vector(v->GT.∫(x->f(x)*v(x),dΩ)+GT.∫(x->v(x),dΓ),Float64,V),
+            GT.assemble_vector(w->GT.∫(x->x⋅∇(w,x),dΩ)-GT.∫(x->w(x),dΓ),Float64,W))
+        A = GT.assemble_matrix(a,Float64,X,X)
+        rectangular(form,U1,U2) = GT.assemble_matrix(form,Float64,U1,U2)
+        @test A ≈ [rectangular((u,v)->GT.∫(x->∇(u,x)⋅∇(v,x),dΩ),V,V) rectangular((p,v)->GT.∫(x->p(x)*v(x),dΩ),W,V);
+            rectangular((u,q)->GT.∫(x->u(x)*q(x),dΓ),V,W) rectangular((p,q)->GT.∫(x->-1.0*f(x)*p(x)*q(x),dΩ),W,W)]
+    end
+end
+
+@testset "Values and quantities as parameters" begin
+    Ω = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
+    dΩ = GT.measure(Ω,2)
+    V = GT.lagrange_space(Ω,1;tensor_size=Val((2,)))
+    c,c2 = SVector(1.0,2.0),SVector(-3.0,0.5)
+    p = GT.parameter(c)
+    form(q) = v->GT.∫(x->q⋅v(x),dΩ)
+    expected = GT.assemble_vector(form(c2),Float64,V)
+    for (q,parameter,parameter2) in ((c,c,c2),(GT.uniform_quantity(c),c,c2),(p,p,GT.parameter(c2)))
+        b,cache = GT.assemble_vector(form(q),Float64,V;parameters=(parameter,),reuse=Val(true))
+        @test b ≈ GT.assemble_vector(form(c),Float64,V)
+        @test GT.update_vector!(b,cache;parameters=(parameter2,)) ≈ expected
+        @test_throws ArgumentError GT.update_vector!(b,cache;parameters=(GT.uniform_quantity(c2),))
+    end
+    q = GT.uniform_quantity(c)
+    @test_throws ArgumentError GT.assemble_vector(form(q),Float64,V;parameters=(q,))
+    @test_throws ArgumentError GT.assemble_matrix((u,v)->GT.∫(x->(q⋅u(x))*(q⋅v(x)),dΩ),Float64,V,V;parameters=(q,))
+end
+
+@testset "Parameters equal to other values of the form" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,2)
+    GT.group_interior_faces!(mesh;group_name="interior_faces")
+    dΛ = GT.measure(GT.skeleton(mesh;group_names=["interior_faces"]),2)
+    V = GT.lagrange_space(Ω,1)
+    wh = GT.interpolate(GT.analytical_field(x->1+x[1],Ω),V)
+    ∇ = ForwardDiff.gradient
+    function test_update(form,p,q)
+        A,cache = GT.assemble_matrix(form(p...),Float64,V,V;parameters=p,reuse=Val(true))
+        @test A ≈ GT.assemble_matrix(form(p...),Float64,V,V)
+        GT.update_matrix!(A,cache;parameters=q)
+        @test A ≈ GT.assemble_matrix(form(q...),Float64,V,V)
+    end
+    # The literals of the compiler (field and face numbers, no factor of an integral) are no parameters.
+    volume(s) = (u,v)->GT.∫(x->s*u(x)*v(x),dΩ)
+    skeleton(s) = (u,v)->GT.∫(x->s*(wh[1](x)+wh[2](x))*u[1](x)*v[2](x),dΛ)
+    factor(s) = (u,v)->s*GT.∫(x->u(x)*v(x),dΩ) + GT.∫(x->∇(u,x)⋅∇(v,x),dΩ)
+    for p in (0,1,2,true), form in (volume,skeleton,factor)
+        test_update(form,(p,),(p isa Bool ? !p : p+3,))
+    end
+    # Parameters with equal values: GT.parameter makes them distinct.
+    two(s,t) = (u,v)->GT.∫(x->s*(u(x)*v(x))+t*(∇(u,x)⋅∇(v,x)),dΩ)
+    test_update(two,(1.0,2.0),(3.0,3.0))
+    test_update(two,map(GT.parameter,(1.0,1.0)),map(GT.parameter,(3.0,5.0)))
+    p = GT.parameter(1.0)
+    for parameters in ((1.0,1.0),(p,p))
+        @test_throws ArgumentError GT.assemble_matrix(two(parameters...),Float64,V,V;parameters)
+    end
+    # A literal of the form equal to the parameter: GT.parameter(2.0) replaces only the parameter.
+    literal(s) = (u,v)->GT.∫(x->s*(2.0*(u(x)*v(x))),dΩ)
+    test_update(literal,(GT.parameter(2.0),),(GT.parameter(3.0),))
+end
+
 @testset "User matrix assembly and shared integration data" begin
     mesh = GT.cartesian_mesh((0,1,0,1,0,1),(2,2,2);simplexify=false)
     omega = GT.interior(mesh)
@@ -675,6 +883,51 @@ end
             build()
             @test length(GT.EVALUATED_EXPRS) == n
         end
+    end
+end
+
+# Operators that are not tabulated are evaluated on the shape functions of the cell, which on
+# a facet is the cell on the selected side.
+@testset "User-defined operators on form arguments" begin
+    warp(x) = x+0.05*sin(3x[1]+x[2])*ones(typeof(x))
+    J = ForwardDiff.jacobian
+    scaled(v,x) = 2.0*v(x)
+    slope(v,x) = ForwardDiff.gradient(v,x)[1]
+    laplacian(v,x) = tr(ForwardDiff.hessian(v,x))
+    divergence(v,x) = tr(J(v,x))
+    for simplexify in (false,true)
+        mesh = GT.cartesian_mesh((0,1,0,1),(3,3);simplexify)
+        affine = mesh
+        simplexify || (mesh = GT.replace_node_coordinates(mesh,map(warp,GT.node_coordinates(mesh))))
+        GT.group_interior_faces!(mesh;group_name="interior faces")
+        Ω,Γ,Λ = GT.interior(mesh),GT.boundary(mesh),GT.skeleton(mesh;group_names=["interior faces"])
+        dΩ,dΓ,dΛ = map(domain->GT.measure(domain,4),(Ω,Γ,Λ))
+        V = GT.lagrange_space(Ω,2;continuous=Val(false))
+        for (operator,tabulated) in ((scaled,(v,x)->2.0*v(x)),(slope,(v,x)->ForwardDiff.gradient(v,x)[1]))
+            for (l,l_ref) in (
+                    (v->GT.∫(x->GT.call(operator,v,x),dΓ), v->GT.∫(x->tabulated(v,x),dΓ)),
+                    (v->GT.∫(x->GT.call(operator,v[1],x)-3*GT.call(operator,v[2],x),dΛ),
+                        v->GT.∫(x->tabulated(v[1],x)-3*tabulated(v[2],x),dΛ)))
+                @test GT.assemble_vector(l,Float64,V) ≈ GT.assemble_vector(l_ref,Float64,V) rtol=1e-11
+            end
+            A = GT.assemble_matrix((u,v)->GT.∫(x->GT.call(operator,u[1],x)*v[2](x),dΛ),Float64,V,V)
+            @test A ≈ GT.assemble_matrix((u,v)->GT.∫(x->tabulated(u[1],x)*v[2](x),dΛ),Float64,V,V) rtol=1e-11
+        end
+        # A quadratic function is in the space, so its Laplacian (2) is exact on each side.
+        c = GT.free_values(GT.interpolate(GT.analytical_field(x->x[1]^2+3*x[1]*x[2],Ω),V))
+        area(measure) = sum(GT.∫(x->1.0,measure))
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v,x),dΩ),Float64,V) ≈ 2*area(dΩ) rtol=1e-10
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v,x),dΓ),Float64,V) ≈ 2*area(dΓ) rtol=1e-10
+        @test c⋅GT.assemble_vector(v->GT.∫(x->GT.call(laplacian,v[1],x)+3*GT.call(laplacian,v[2],x),dΛ),Float64,V) ≈
+            8*area(dΛ) rtol=1e-10
+        # Raviart-Thomas: with the Piola map and the signs of the DOFs.
+        Ωa,Γa = GT.interior(affine),GT.boundary(affine)
+        dΩa,dΓa,n = GT.measure(Ωa,2),GT.measure(Γa,2),GT.unit_normal(affine,1)
+        R = GT.raviart_thomas_space(Ωa,0)
+        w = SVector(1.0,2.0)
+        b = GT.assemble_vector(v->GT.∫(x->w⋅GT.call(scaled,v,x)+GT.call(divergence,v,x),dΩa) +
+            GT.∫(x->GT.call(scaled,v,x)⋅n(x),dΓa),Float64,R)
+        @test b ≈ GT.assemble_vector(v->GT.∫(x->w⋅(2.0*v(x))+tr(J(v,x)),dΩa)+GT.∫(x->2.0*(v(x)⋅n(x)),dΓa),Float64,R) rtol=1e-11
     end
 end
 

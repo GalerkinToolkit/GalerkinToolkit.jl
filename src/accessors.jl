@@ -1,3 +1,22 @@
+# STATUS: legacy. This file is to be removed eventually.
+#
+# Generated assembly code reads plain arrays, prepared in compiler_data.jl. Do not add new
+# uses of the accessors: put the data that is needed into an array there instead.
+#
+# What still uses this file, and must be moved before it can be removed:
+# - Prototypes in compiler.jl, which only need a type: CoordinateTerm, WeightTerm, and
+#   TabulatedTerm of form arguments, discrete fields and physical maps.
+# - Generated code, in one case: sampling or plotting a Lagrange field on a mesh with several
+#   types of cells or faces (expression_TabulatedTerm of a DiscreteFieldTerm).
+# - Allocation in assembly.jl, for the DOFs and the number of cells around a face:
+#   allocate_vector, and allocate_matrix_barrier! of the methods without position tables.
+# - Serial loops, for the number of points: scalar_assembly_loop, face_contribution_loop!
+#   and sample.
+# - Outside of assembly: complexify, face_diameter_field and the normals in visualization.jl.
+# - Plain functions that only need another file: max_num_points and inv_map.
+# - The iterators for hand-written loops (each_face, each_point, ...) in the first part of the
+#   file. They are public and used in the documentation, so they need a replacement. They do
+#   not apply the Piola map and the signs of Raviart-Thomas spaces (see dof_signs).
 
 function each_face(a::NewAbstractAccessor)
     EachFace(a)
@@ -1401,7 +1420,7 @@ function coordinate(a::AnalyticalFieldAccessor)
     coordinate(mesh_accessor)
 end
 
-# Old stuff
+# Old stuff: accessors that are functions of the face, the point and the DOF.
 
 function accessor(a,b)
     Accessor(a,b)
@@ -1708,13 +1727,17 @@ function inv_map(f,x0)
         tol = 1.0e-12
         J = nothing
         niters = 100
+        # The derivatives of order n converge n steps after the value.
+        extra_iters = eltype(fx) <: ForwardDiff.Dual ? 2 : 0
         for _ in 1:niters
             J = ForwardDiff.jacobian(f,x)
             Jinv = pseudo_inverse_if_not_square(J)
             dx = Jinv*(fx-f(x))
             x += dx
-            if norm(dx) < tol
-                return x
+            # Not norm(dx): it is NaN for a dual number with value 0 and nonzero derivatives.
+            if sum(abs2,dx) < tol^2
+                extra_iters == 0 && return x
+                extra_iters -= 1
             end
         end
         error("Max iterations reached")

@@ -27,7 +27,7 @@ end
 # Integrals
 
 function integrate(f,quadrature::AbstractQuadrature)
-    coefficient = 1
+    coefficient = nothing # no factor (a number could be equal to a parameter of the form)
     contribution = DomainContribution(f,quadrature,coefficient)
     integral(contribution)
 end
@@ -58,6 +58,7 @@ function quantity(contribution::DomainContribution)
     x = coordinate_quantity(quadrature)
     dV = weight_quantity(quadrature)
     coefficient = GT.coefficient(contribution)
+    coefficient === nothing && return integrand(x)*dV
     alpha = uniform_quantity(coefficient)
     alpha*integrand(x)*dV
 end
@@ -115,11 +116,11 @@ function merge_contributions(contribs::Tuple)
 end
 
 function merge_contribution(a::DomainContribution,b::DomainContribution)
-    scaled(coefficient,f,x) = as_quantity(isone(coefficient) ? f(x) : coefficient*f(x))
+    scaled(coefficient,f,x) = as_quantity(coefficient === nothing ? f(x) : coefficient*f(x))
     fa,ca = a.integrand,a.coefficient
     fb,cb = b.integrand,b.coefficient
     integrand = x -> scaled(ca,fa,x) + scaled(cb,fb,x)
-    DomainContribution(integrand,a.quadrature,1)
+    DomainContribution(integrand,a.quadrature,nothing)
 end
 
 as_quantity(v::AbstractQuantity) = v
@@ -127,8 +128,8 @@ as_quantity(v) = uniform_quantity(v)
 
 function Base.:*(v::Number,int::Integral)
     contribs = map(GT.contributions(int)) do contribution
-        coefficient = v*GT.coefficient(contribution)
-        replace_coefficient(contribution,coefficient)
+        coefficient = GT.coefficient(contribution)
+        replace_coefficient(contribution,coefficient === nothing ? v : v*coefficient)
     end
     Integral(contribs)
 end
@@ -245,8 +246,65 @@ prepare_vector_allocation(::Union{SerialExecution,CPUThreadedExecution},allocati
 backend_vector(::AbstractAssemblyExecution,x) = x
 
 finish_assembly!(::AbstractAssemblyExecution) = nothing
-validate_parameters(::AbstractAssemblyExecution,parameters) = nothing
-validate_update(execution,parameters,cache) = validate_parameters(execution,parameters)
+validate_parameters(::AbstractAssemblyExecution,parameters) = check_parameter_values(parameters)
+
+# Parameters are recognized in a form by their value. A quantity built by uniform_quantity
+# or an operation is not a value of the form, so updates would silently ignore it.
+function check_parameter_values(parameters)
+    parameters isa Tuple && any(p -> p isa Quantity,parameters) && throw(ArgumentError(
+        "a quantity cannot be an assembly parameter: pass the value used in the form, " *
+        "e.g. parameters=(c,) for c or uniform_quantity(c), or GT.parameter(c)"))
+    nothing
+end
+function validate_update(execution,parameters,cache)
+    validate_parameters(execution,parameters)
+    check_field_spaces(cache.parameter_spaces,parameters)
+end
+
+# The values that replace the given parameters in the terms of a form. A form uses the
+# fields of a multi-field function (u,p = x), not the function itself.
+assembly_parameters(parameters) = parameters
+assembly_parameters(::Tuple{}) = ()
+assembly_parameters(parameters::Tuple) =
+    (parameter_values(first(parameters))...,assembly_parameters(Base.tail(parameters))...)
+parameter_values(p) = (p,)
+parameter_values(p::DiscreteField{A,<:CartesianProductSpace} where A) = fields(p)
+
+# Generated code captures the space of a field and reads only its values from the parameters.
+parameter_spaces(parameters) = ()
+parameter_spaces(parameters::Tuple) = map(p -> p isa DiscreteField ? GT.space(p) : nothing,parameters)
+
+function check_field_spaces(spaces,parameters)
+    parameters isa Tuple || return nothing
+    foreach(spaces,parameters) do space,p
+        space === nothing || (p isa DiscreteField && GT.space(p) === space) || throw(ArgumentError(
+            "a field given as a parameter must be defined on the same space object in every update"))
+    end
+end
+
+# A generated prepare function that checks the spaces of its field parameters, for the
+# assembly functions without an update cache.
+struct FieldSpacesCheck{F,S}
+    prepare::F
+    spaces::S
+end
+
+function (check::FieldSpacesCheck)(parameters...)
+    check_field_spaces(check.spaces,parameters)
+    check.prepare(parameters...)
+end
+
+check_field_spaces_at_update(prepare,parameters) = any(p -> p isa DiscreteField,parameters) ?
+    FieldSpacesCheck(prepare,parameter_spaces(parameters)) : prepare
+
+# Device storage for the values of host fields given as parameters, reused by the updates,
+# and the parameters of a kernel launch.
+parameter_buffers(::AbstractAssemblyExecution,parameters) = nothing
+launch_parameters(::AbstractAssemblyExecution,buffers,parameters) = parameters
+
+# The field `uh`, given as the only parameter when `buffers` were allocated, with its free
+# values stored where the kernels read them.
+backend_field(::AbstractAssemblyExecution,uh,buffers) = uh
 
 """
     AssemblyWorker(id, count, nelements, Val(distribution))
@@ -418,8 +476,9 @@ function sample!(f,vals,quadrature::AbstractQuadrature;
         parameters = (),
         reuse = isempty(parameters) ? Val(false) : Val(true),
     )
+    parameters = assembly_parameters(parameters)
     params_loop = generate_sample(f,quadrature;parameters)
-    runner = AssemblyRunner(params_loop,vals)
+    runner = AssemblyRunner(check_field_spaces_at_update(params_loop,parameters),vals)
     run_assembly!(runner,parameters)
     if val_parameter(reuse)
         vals, runner
@@ -429,7 +488,7 @@ function sample!(f,vals,quadrature::AbstractQuadrature;
 end
 
 function update_sample!(vals,runner;parameters=())
-    run_assembly!(runner,vals,parameters)
+    run_assembly!(runner,vals,assembly_parameters(parameters))
     vals
 end
 
@@ -439,11 +498,12 @@ function assemble_scalar(integral::Integral;
         reuse = isempty(parameters) ? Val(false) : Val(true),
         execution::SerialExecution = SerialExecution(),
     )
+    parameters = assembly_parameters(parameters)
     contributions = GT.contributions(integral)
     loops = map(contributions) do contribution
         init = zero(prototype(contribution))
         params_loop = generate_assemble_scalar(execution,contribution;parameters)
-        runner = ScalarAssemblyRunner(params_loop,init)
+        runner = ScalarAssemblyRunner(check_field_spaces_at_update(params_loop,parameters),init)
         run_assembly!(runner,parameters)
         runner
     end
@@ -456,6 +516,7 @@ function assemble_scalar(integral::Integral;
 end
 
 function update_scalar(loops; parameters=())
+    parameters = assembly_parameters(parameters)
     sum(loops) do runner
         run_assembly!(runner,parameters)
         runner.result
@@ -471,8 +532,9 @@ function assemble_face_contribution!(face_to_val,contribution::DomainContributio
         reuse = isempty(parameters) ? Val(false) : Val(true),
         execution::SerialExecution = SerialExecution(),
     )
+    parameters = assembly_parameters(parameters)
     params_loop = generate_assemble_face_contribution(execution,contribution;parameters)
-    runner = AssemblyRunner(params_loop,face_to_val)
+    runner = AssemblyRunner(check_field_spaces_at_update(params_loop,parameters),face_to_val)
     run_assembly!(runner,parameters)
     if val_parameter(reuse)
         face_to_val, runner
@@ -482,7 +544,7 @@ function assemble_face_contribution!(face_to_val,contribution::DomainContributio
 end
 
 function update_face_contribution!(face_to_val,runner;parameters=())
-    run_assembly!(runner,face_to_val,parameters)
+    run_assembly!(runner,face_to_val,assembly_parameters(parameters))
     face_to_val
 end
 
@@ -518,42 +580,9 @@ function assemble_vector(f,::Type{T},space;
     execution::AbstractAssemblyExecution = SerialExecution(),
     kwargs...
     ) where T
-
-    haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
-    validate_assembly(execution)
-    validate_parameters(execution,parameters)
-    threaded = assembly_uses_workers(execution)
-    arg = 1
-    dv = form_argument_quantity(space,arg)
-    integral = f(dv)
-    contributions = GT.contributions(integral)
-    domains = map(GT.domain,contributions)
-    host_alloc = allocate_vector(T,space,domains...;kwargs...)
-    alloc = prepare_vector_allocation(execution,host_alloc)
-    if threaded && !is_direct_vector_allocation(alloc.allocation)
-        throw(ArgumentError("threaded vector assembly requires direct_vector_assembly()"))
+    ((b,cache),) = assemble_forms(execution,parameters) do
+        (vector_form(f,T,space;execution,kwargs...),)
     end
-    optimize_options = if haskey(kwargs, :optimize_options)
-        kwargs[:optimize_options]
-    else
-        nothing
-    end
-    # One kernel per contribution, sharing a single fused initialization.
-    # Each kernel scatters with the prepared positions of its domain.
-    domain_ids = ntuple(identity,length(contributions))
-    prototypes = map(i -> vector_assembly_contribution_allocation(host_alloc,i),domain_ids)
-    prepares = generate_assemble_vectors(execution,contributions,space,prototypes;
-        parameters,optimize_options)
-    loops = map(prepares,contributions,domain_ids) do prepare,contribution,i
-        argument = vector_assembly_contribution_allocation(alloc,i)
-        runner = assembly_runner(execution,prepare,argument,num_faces(GT.domain(contribution)))
-        run_assembly!(runner,parameters)
-        runner
-    end
-    b, vector_cache = compress(alloc;reuse=Val(true))
-    finish_assembly!(execution)
-    parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    cache = (;loops,alloc,vector_cache,execution,parameter_count)
     if val_parameter(reuse)
         b, cache
     else
@@ -562,13 +591,87 @@ function assemble_vector(f,::Type{T},space;
 end
 
 function update_vector!(b,cache;parameters=())
-    (;loops,alloc,vector_cache,execution) = cache
-    validate_update(execution,parameters,cache)
-    reset!(alloc)
-    run_assembly_loops!(loops,parameters)
-    compress!(alloc,b,vector_cache)
-    finish_assembly!(execution)
+    update_forms!((b,),(cache,),parameters)
     b
+end
+
+# A linear or bilinear form, as assemble_forms needs it. For each contribution, `arguments`
+# holds the allocation that its kernel fills, `prototypes` the host allocation that the code
+# generation inspects, and `write(contribution,prototype)` returns its assembly term.
+# The fields are not concretely typed on purpose: only the setup reads them, and compiling it
+# for the types of the forms and spaces doubled the setup time of the Stokes equations.
+struct AssemblyForm
+    contributions::Tuple
+    fields::Tuple # of the test and trial spaces
+    alloc::Any
+    arguments::Tuple
+    prototypes::Tuple
+    write::Any
+end
+
+function vector_form(f,::Type{T},space;execution,optimize_options=nothing,kwargs...) where T
+    haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
+    dv = form_argument_quantity(space,1)
+    contributions = GT.contributions(f(dv))
+    host_alloc = allocate_vector(T,space,map(GT.domain,contributions)...;kwargs...)
+    alloc = prepare_vector_allocation(execution,host_alloc)
+    if assembly_uses_workers(execution) && !is_direct_vector_allocation(alloc.allocation)
+        throw(ArgumentError("threaded vector assembly requires direct_vector_assembly()"))
+    end
+    # Each kernel scatters with the prepared positions of its domain.
+    domain_ids = ntuple(identity,length(contributions))
+    arguments = map(i -> vector_assembly_contribution_allocation(alloc,i),domain_ids)
+    prototypes = map(i -> vector_assembly_contribution_allocation(host_alloc,i),domain_ids)
+    AssemblyForm(contributions,fields(space),alloc,arguments,prototypes,
+        (contribution,allocation) -> write_assemble_vector(contribution,space;
+            optimize_options,allocation,workspace_backend=execution))
+end
+
+# Assemble the forms returned by `build_forms()` with kernels that share a single fused
+# initialization (see generate_assembly). Returns a tuple with the output and the update
+# cache of each form. The caches share the device storage of the parameters, and each of
+# them can be updated alone.
+function assemble_forms(build_forms,execution,parameters)
+    validate_assembly(execution)
+    parameters = assembly_parameters(parameters)
+    validate_parameters(execution,parameters)
+    forms = build_forms()
+    prepares = generate_assembly(execution,forms;parameters)
+    buffers = parameter_buffers(execution,parameters)
+    arguments = launch_parameters(execution,buffers,parameters)
+    results = map(forms,prepares) do form,form_prepares
+        loops = map(form_prepares,form.arguments,form.contributions) do prepare,argument,contribution
+            runner = assembly_runner(execution,prepare,argument,num_faces(GT.domain(contribution)))
+            run_assembly!(runner,arguments)
+            runner
+        end
+        output,output_cache = compress(form.alloc;reuse=Val(true))
+        output,(;loops,alloc=form.alloc,output_cache,execution,
+            parameter_count=parameters isa Tuple ? length(parameters) : nothing,
+            parameter_spaces=parameter_spaces(parameters),parameter_buffers=buffers)
+    end
+    finish_assembly!(execution)
+    results
+end
+
+# Update outputs assembled with the same parameters, given with their caches.
+function update_forms!(outputs::Tuple,caches::Tuple,parameters)
+    cache = first(caches)
+    (;execution,parameter_buffers) = cache
+    parameters = assembly_parameters(parameters)
+    validate_update(execution,parameters,cache)
+    arguments = launch_parameters(execution,parameter_buffers,parameters)
+    map((output,cache) -> update_form!(output,cache,arguments),outputs,caches)
+    finish_assembly!(execution)
+    nothing
+end
+
+function update_form!(output,cache,arguments)
+    (;loops,alloc,output_cache) = cache
+    reset!(alloc)
+    run_assembly_loops!(loops,arguments)
+    compress!(alloc,output,output_cache)
+    nothing
 end
 
 # Runners of different kernels have different types: recurse over the tuple so
@@ -637,9 +740,12 @@ selected at assembly time.
 function assemble_matrix(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    execution::AbstractAssemblyExecution = SerialExecution(),
     kwargs...
     ) where T
-    A,cache = assemble_allocated_matrix(allocate_matrix,f,T,trial_space,test_space;parameters,kwargs...)
+    ((A,cache),) = assemble_forms(execution,parameters) do
+        (matrix_form(allocate_matrix,f,T,trial_space,test_space;execution,kwargs...),)
+    end
     if val_parameter(reuse)
         A, cache
     else
@@ -647,56 +753,30 @@ function assemble_matrix(f,::Type{T},trial_space,test_space;
     end
 end
 
+function update_matrix!(A,cache;parameters=())
+    update_forms!((A,),(cache,),parameters)
+    A
+end
+
 # `allocate` is allocate_matrix, or allocate_matrix_with_free_and_dirichlet_columns to fill
-# the pair (A,Ad) with the same kernels. Returns the matrix, or the pair, and the update cache.
-function assemble_allocated_matrix(allocate,f,::Type{T},trial_space,test_space;
-    parameters = (),
-    execution::AbstractAssemblyExecution = SerialExecution(),
-    optimize_options = nothing,
-    kwargs...
-    ) where T
+# the pair (A,Ad) with the same kernels.
+function matrix_form(allocate,f,::Type{T},trial_space,test_space;
+        execution,optimize_options=nothing,kwargs...) where T
     haskey(kwargs,:fastmath) && throw(ArgumentError("set fastmath on the execution policy"))
-    validate_assembly(execution)
-    validate_parameters(execution,parameters)
-    threaded = assembly_uses_workers(execution)
-    arg_test = 1
-    arg_trial = 2
-    du = form_argument_quantity(trial_space,arg_trial)
-    dv = form_argument_quantity(test_space,arg_test)
-    integral = f(du,dv)
-    contributions = GT.contributions(integral)
-    domains = map(GT.domain,contributions)
-    host_alloc = allocate(T,test_space,trial_space,domains...;kwargs...)
+    dv = form_argument_quantity(test_space,1)
+    du = form_argument_quantity(trial_space,2)
+    contributions = GT.contributions(f(du,dv))
+    host_alloc = allocate(T,test_space,trial_space,map(GT.domain,contributions)...;kwargs...)
     alloc = prepare_matrix_allocation(execution,host_alloc)
-    if threaded && !is_element_csc_allocation(alloc)
+    if assembly_uses_workers(execution) && !is_element_csc_allocation(alloc)
         throw(ArgumentError("threaded matrix assembly requires element_csc_assembly()"))
     end
     domain_ids = ntuple(identity,length(contributions))
-    domain_allocs = map(domain_id -> matrix_assembly_contribution_allocation(alloc,domain_id),domain_ids)
-    prototypes = alloc === host_alloc ? domain_allocs :
-        map(domain_id -> matrix_assembly_contribution_allocation(host_alloc,domain_id),domain_ids)
-    # One kernel per contribution, sharing a single fused initialization.
-    prepares = generate_assemble_matrices(execution,contributions,trial_space,test_space,prototypes;
-        parameters,optimize_options)
-    loops = map(prepares,domain_allocs,contributions) do prepare,domain_alloc,contribution
-        runner = assembly_runner(execution,prepare,domain_alloc,num_faces(GT.domain(contribution)))
-        run_assembly!(runner,parameters)
-        runner
-    end
-    A, matrix_cache = compress(alloc;reuse=Val(true))
-    finish_assembly!(execution)
-    parameter_count = parameters isa Tuple ? length(parameters) : nothing
-    A, (;loops,alloc,matrix_cache,execution,parameter_count)
-end
-
-function update_matrix!(A,cache;parameters=())
-    (;loops,alloc,matrix_cache,execution) = cache
-    validate_update(execution,parameters,cache)
-    reset!(alloc)
-    run_assembly_loops!(loops,parameters)
-    compress!(alloc,A,matrix_cache)
-    finish_assembly!(execution)
-    A
+    arguments = map(i -> matrix_assembly_contribution_allocation(alloc,i),domain_ids)
+    prototypes = map(i -> matrix_assembly_contribution_allocation(host_alloc,i),domain_ids)
+    AssemblyForm(contributions,(fields(trial_space)...,fields(test_space)...),alloc,arguments,prototypes,
+        (contribution,allocation) -> write_assemble_matrix(contribution,trial_space,test_space;
+            optimize_options,allocation,workspace_backend=execution))
 end
 
 """
@@ -714,11 +794,14 @@ resize `nonzeros(A)`.
 function assemble_matrix_with_free_and_dirichlet_columns(f,::Type{T},trial_space,test_space;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    execution::AbstractAssemblyExecution = SerialExecution(),
     free_or_dirichlet = FREE, # Rows
     kwargs...
     ) where T
-    (A,Ad),cache = assemble_allocated_matrix(allocate_matrix_with_free_and_dirichlet_columns,
-        f,T,trial_space,test_space;parameters,free_or_dirichlet,kwargs...)
+    (((A,Ad),cache),) = assemble_forms(execution,parameters) do
+        (matrix_form(allocate_matrix_with_free_and_dirichlet_columns,f,T,trial_space,test_space;
+            execution,free_or_dirichlet,kwargs...),)
+    end
     if val_parameter(reuse)
         A,Ad,cache
     else
@@ -732,13 +815,26 @@ end
 
 # 1 and 2 forms.
 
+"""
+    assemble_matrix_and_vector(a, l, T, U, V; execution=SerialExecution(), kwargs...)
+
+Assemble the matrix of the bilinear form `a` and the vector of the linear form `l`. The
+kernels of both share one initialization: integration data of the spaces, measures and
+fields that both forms use (the same objects) is prepared once, and on a device it is stored
+once. `reuse=Val(true)` returns a cache for `update_matrix_and_vector!`, which passes the
+parameters to the kernels of both. To update only one of them, use
+`update_matrix!(A,cache.matrix_cache)` or `update_vector!(b,cache.vector_cache)`.
+"""
 function assemble_matrix_and_vector(a,l,::Type{T},U,V;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    execution::AbstractAssemblyExecution = SerialExecution(),
     kwargs...
     ) where T
-    A,matrix_cache = assemble_matrix(a,T,U,V;parameters,reuse=Val(true),kwargs...)
-    b,vector_cache = assemble_vector(l,T,V;parameters,reuse=Val(true),kwargs...)
+    (A,matrix_cache),(b,vector_cache) = assemble_forms(execution,parameters) do
+        (matrix_form(allocate_matrix,a,T,U,V;execution,kwargs...),
+            vector_form(l,T,V;execution,kwargs...))
+    end
     cache = (;matrix_cache,vector_cache)
     if val_parameter(reuse)
         A,b,cache
@@ -747,22 +843,23 @@ function assemble_matrix_and_vector(a,l,::Type{T},U,V;
     end
 end
 
-function update_matrix_and_vector!(A,b,cache;parameters)
-    (;matrix_cache,vector_cache) = cache
-    update_matrix!(A,matrix_cache;parameters)
-    update_vector!(b,vector_cache;parameters)
+function update_matrix_and_vector!(A,b,cache;parameters=())
+    update_forms!((A,b),(cache.matrix_cache,cache.vector_cache),parameters)
     A,b
 end
 
 function assemble_matrix_and_vector_with_free_and_dirichlet_columns(a,l,::Type{T},U,V;
     parameters = (),
     reuse = isempty(parameters) ? Val(false) : Val(true),
+    execution::AbstractAssemblyExecution = SerialExecution(),
     free_or_dirichlet = FREE, #Rows
     kwargs...
     ) where T
-    A,Ad,matrix_cache = assemble_matrix_with_free_and_dirichlet_columns(
-        a,T,U,V;parameters,reuse=Val(true),free_or_dirichlet,kwargs...)
-    b,vector_cache = assemble_vector(l,T,V;parameters,reuse=Val(true),free_or_dirichlet,kwargs...)
+    ((A,Ad),matrix_cache),(b,vector_cache) = assemble_forms(execution,parameters) do
+        (matrix_form(allocate_matrix_with_free_and_dirichlet_columns,a,T,U,V;
+                execution,free_or_dirichlet,kwargs...),
+            vector_form(l,T,V;execution,free_or_dirichlet,kwargs...))
+    end
     cache = (;matrix_cache,vector_cache)
     if val_parameter(reuse)
         A,Ad,b,cache
@@ -773,9 +870,7 @@ end
 
 # Returns what assemble_matrix_and_vector_with_free_and_dirichlet_columns assembles.
 function update_matrix_and_vector_with_free_and_dirichlet_columns!(A,Ad,b,cache;parameters=())
-    (;matrix_cache,vector_cache) = cache
-    update_matrix_with_free_and_dirichlet_columns!(A,Ad,matrix_cache;parameters)
-    update_vector!(b,vector_cache;parameters)
+    update_forms!(((A,Ad),b),(cache.matrix_cache,cache.vector_cache),parameters)
     A,Ad,b
 end
 
@@ -809,38 +904,81 @@ end
 
 # Nonlinear problems
 
+"""
+    PartitionedSolvers_nonlinear_problem(uh, r, j, V=GT.space(uh); execution=SerialExecution(), kwargs...)
+
+Nonlinear problem with residual `r(uh)` and Jacobian `j(uh)`, assembled together with
+[`assemble_matrix_and_vector`](@ref). The free values of `uh` are the initial guess and its
+Dirichlet values are read in every evaluation. Get the solution with
+`GT.solution_field(uh,solver)` or `GT.solution_field!(uh,solver)`.
+
+With `CUDAExecution()`, the matrix, the residual and the solution vector are device arrays,
+and an evaluation takes the free values from the solution vector on the device. Thus, the
+free values of a `uh` stored on the host are not changed by the solver.
+"""
 function PartitionedSolvers_nonlinear_problem(uh::DiscreteField,r,j,V=GT.space(uh);
         assembly_method = (;),
+        execution::AbstractAssemblyExecution = SerialExecution(),
         kwargs...
     )
     U = GT.space(uh)
     parameters = (uh,)
     method = vector_assembly_method(;assembly_method...)
-    x = vector_from_values(method,free_values(uh))
+    x = backend_vector(execution,vector_from_values(method,free_values(uh)))
     T = eltype(x)
-    b,residual_cache = assemble_vector(r(uh),T,V;parameters,assembly_method,kwargs...)
-    A,jacobian_cache = assemble_matrix(j(uh),T,U,V;parameters,assembly_method,kwargs...)
-    workspace = (;uh,residual_cache,jacobian_cache,assembly_method)
+    A,b,cache = assemble_matrix_and_vector(j(uh),r(uh),T,U,V;
+        parameters,reuse=Val(true),assembly_method,execution,kwargs...)
+    uh = backend_field(execution,uh,cache.vector_cache.parameter_buffers)
+    workspace = (;uh,cache,assembly_method)
     PS.nonlinear_problem(nonlinear_problem_update,x,b,A,workspace)
 end
 
 function nonlinear_problem_update(p)
-    (;uh,residual_cache,jacobian_cache,assembly_method) = PS.workspace(p)
+    (;uh,cache,assembly_method) = PS.workspace(p)
     x = PS.solution(p)
     solution_field!(uh,x;assembly_method)
     A = PS.jacobian(p)
     b = PS.residual(p)
     parameters = (uh,)
     if b !== nothing && A !== nothing
-        update_vector!(b,residual_cache;parameters)
-        update_matrix!(A,jacobian_cache;parameters)
-    elseif b !== nothing && A === nothing
-        update_vector!(b,residual_cache;parameters)
-    elseif b === nothing && A !== nothing
-        update_matrix!(A,jacobian_cache;parameters)
+        update_matrix_and_vector!(A,b,cache;parameters)
+    elseif b !== nothing
+        update_vector!(b,cache.vector_cache;parameters)
+    elseif A !== nothing
+        update_matrix!(A,cache.matrix_cache;parameters)
     end
     p = PS.update(p,solution=x,residual=b,jacobian=A)
 end
+
+# Solvers
+
+"""
+    default_solver(problem; kwargs...)
+
+A PartitionedSolvers solver for a linear or nonlinear problem that suits the storage of its
+matrix, e.g. `PS.solve(GT.default_solver(problem))`.
+
+- Matrices on the host: the default solver of PartitionedSolvers, a sparse LU factorization.
+- Matrices assembled with `CUDAExecution()`: a direct solver on the device. This is the LU
+  factorization of cuDSS if the package CUDSS is loaded, and the much slower sparse QR
+  factorization of cuSOLVER otherwise.
+- Nonlinear problems: `PS.newton_raphson` with this function as its linear solver. The keyword
+  arguments are those of `PS.newton_raphson`; `solver` replaces the linear solver.
+"""
+default_solver(p::PS.AbstractLinearProblem) = default_linear_solver(PS.matrix(p),p)
+default_solver(p::PS.AbstractNonlinearProblem;solver=default_solver,kwargs...) =
+    PS.newton_raphson(p;solver,kwargs...)
+default_linear_solver(A,p) = PS.default_solver(p)
+
+"""
+    jacobi_preconditioner(problem)
+
+The inverse of the diagonal of the matrix of a linear problem as a preconditioner, e.g.
+`PS.cg(problem; Pl=GT.jacobi_preconditioner(problem))`. The preconditioner of a matrix
+assembled with `CUDAExecution()` is computed on the device, whenever the matrix changes.
+"""
+jacobi_preconditioner(p::PS.AbstractLinearProblem) = jacobi_preconditioner(PS.matrix(p),p)
+jacobi_preconditioner(A,p) = PS.preconditioner(PS.jacobi_correction,p)
 
 # Solution fields
 
