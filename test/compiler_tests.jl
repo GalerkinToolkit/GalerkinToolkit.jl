@@ -430,6 +430,57 @@ end
     end
 end
 
+@testset "Tables are reused only once filled" begin
+    # The table of the shape functions for all points is filled in a node loop around the node
+    # loop of the products: there, the products read the shape functions of all nodes, which are
+    # not in this table yet. Nodes unrolled (k=2) and not (k=3).
+    Ω = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
+    E = SMatrix{2,2}(1.0,2.0,0.5,3.0)
+    for k in (2,3)
+        dΩ = GT.measure(Ω,2k)
+        V = GT.lagrange_space(Ω,k;tensor_size=Val((2,)))
+        a(u,v,x) = (E*u(x))⋅v(x)
+        b(u,v,x) = x[2]*u(x)[2]*v(x)[2]
+        assemble(f) = GT.assemble_matrix((u,v)->GT.∫(x->f(u,v,x),dΩ),Float64,V,V)
+        @test assemble((u,v,x)->a(u,v,x)+b(u,v,x)) ≈ assemble(a)+assemble(b)
+    end
+end
+
+@testset "Tables shared by equal spaces" begin
+    # Spaces created separately, also with other DOF numberings, use one table if their shape
+    # functions are equal.
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,3))
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΩ,dΓ = GT.measure(Ω,4),GT.measure(Γ,4)
+    space(k=2;kwargs...) = GT.lagrange_space(Ω,k;kwargs...)
+    V = space()
+    f = GT.analytical_field(x->1+x[1]*x[2],Ω)
+    ∇ = ForwardDiff.gradient
+    l((v,w)) = GT.∫(x->f(x)*v(x)+x⋅∇(w,x),dΩ) + GT.∫(x->v(x)-w(x),dΓ)
+    a((u,p),(v,q)) = GT.∫(x->∇(u,x)⋅∇(v,x)+p(x)*v(x)-f(x)*p(x)*q(x),dΩ) + GT.∫(x->u(x)*q(x),dΓ)
+    count_tables(V) = begin
+        integral = l(GT.form_argument_quantity(V,1))
+        terms = map(c -> GT.optimize(GT.write_assemble_vector(c,V)),GT.contributions(integral))
+        spaces = Base.IdSet{Any}()
+        visit(t) = t isa GT.FormArgumentTerm ? push!(spaces,GT.value(GT.dependencies(t)[2])) : foreach(visit,GT.dependencies(t))
+        foreach(visit,GT.share_form_argument_spaces(terms))
+        length(spaces)
+    end
+    for (W,ntables) in ((V,1),(space(),1),(space(;dirichlet_boundary=Γ),1),(space(;continuous=Val(false)),1),(space(1),2),
+            (GT.lagrange_space(GT.interior(mesh),2),1),(space(2;space_type=Val(:P)),2))
+        X = V×W
+        @test count_tables(X) == ntables
+        # The blocks of the product space are those of the form with one space at a time.
+        b = GT.assemble_vector(l,Float64,X)
+        @test b ≈ vcat(GT.assemble_vector(v->GT.∫(x->f(x)*v(x),dΩ)+GT.∫(x->v(x),dΓ),Float64,V),
+            GT.assemble_vector(w->GT.∫(x->x⋅∇(w,x),dΩ)-GT.∫(x->w(x),dΓ),Float64,W))
+        A = GT.assemble_matrix(a,Float64,X,X)
+        rectangular(form,U1,U2) = GT.assemble_matrix(form,Float64,U1,U2)
+        @test A ≈ [rectangular((u,v)->GT.∫(x->∇(u,x)⋅∇(v,x),dΩ),V,V) rectangular((p,v)->GT.∫(x->p(x)*v(x),dΩ),W,V);
+            rectangular((u,q)->GT.∫(x->u(x)*q(x),dΓ),V,W) rectangular((p,q)->GT.∫(x->-1.0*f(x)*p(x)*q(x),dΩ),W,W)]
+    end
+end
+
 @testset "Values and quantities as parameters" begin
     Ω = GT.interior(GT.cartesian_mesh((0,1,0,1),(2,2)))
     dΩ = GT.measure(Ω,2)
@@ -447,6 +498,41 @@ end
     q = GT.uniform_quantity(c)
     @test_throws ArgumentError GT.assemble_vector(form(q),Float64,V;parameters=(q,))
     @test_throws ArgumentError GT.assemble_matrix((u,v)->GT.∫(x->(q⋅u(x))*(q⋅v(x)),dΩ),Float64,V,V;parameters=(q,))
+end
+
+@testset "Parameters equal to other values of the form" begin
+    mesh = GT.cartesian_mesh((0,1,0,1),(2,2))
+    Ω = GT.interior(mesh)
+    dΩ = GT.measure(Ω,2)
+    GT.group_interior_faces!(mesh;group_name="interior_faces")
+    dΛ = GT.measure(GT.skeleton(mesh;group_names=["interior_faces"]),2)
+    V = GT.lagrange_space(Ω,1)
+    wh = GT.interpolate(GT.analytical_field(x->1+x[1],Ω),V)
+    ∇ = ForwardDiff.gradient
+    function test_update(form,p,q)
+        A,cache = GT.assemble_matrix(form(p...),Float64,V,V;parameters=p,reuse=Val(true))
+        @test A ≈ GT.assemble_matrix(form(p...),Float64,V,V)
+        GT.update_matrix!(A,cache;parameters=q)
+        @test A ≈ GT.assemble_matrix(form(q...),Float64,V,V)
+    end
+    # The literals of the compiler (field and face numbers, no factor of an integral) are no parameters.
+    volume(s) = (u,v)->GT.∫(x->s*u(x)*v(x),dΩ)
+    skeleton(s) = (u,v)->GT.∫(x->s*(wh[1](x)+wh[2](x))*u[1](x)*v[2](x),dΛ)
+    factor(s) = (u,v)->s*GT.∫(x->u(x)*v(x),dΩ) + GT.∫(x->∇(u,x)⋅∇(v,x),dΩ)
+    for p in (0,1,2,true), form in (volume,skeleton,factor)
+        test_update(form,(p,),(p isa Bool ? !p : p+3,))
+    end
+    # Parameters with equal values: GT.parameter makes them distinct.
+    two(s,t) = (u,v)->GT.∫(x->s*(u(x)*v(x))+t*(∇(u,x)⋅∇(v,x)),dΩ)
+    test_update(two,(1.0,2.0),(3.0,3.0))
+    test_update(two,map(GT.parameter,(1.0,1.0)),map(GT.parameter,(3.0,5.0)))
+    p = GT.parameter(1.0)
+    for parameters in ((1.0,1.0),(p,p))
+        @test_throws ArgumentError GT.assemble_matrix(two(parameters...),Float64,V,V;parameters)
+    end
+    # A literal of the form equal to the parameter: GT.parameter(2.0) replaces only the parameter.
+    literal(s) = (u,v)->GT.∫(x->s*(2.0*(u(x)*v(x))),dΩ)
+    test_update(literal,(GT.parameter(2.0),),(GT.parameter(3.0),))
 end
 
 @testset "User matrix assembly and shared integration data" begin

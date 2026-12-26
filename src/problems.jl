@@ -27,7 +27,7 @@ end
 # Integrals
 
 function integrate(f,quadrature::AbstractQuadrature)
-    coefficient = 1
+    coefficient = nothing # no factor (a number could be equal to a parameter of the form)
     contribution = DomainContribution(f,quadrature,coefficient)
     integral(contribution)
 end
@@ -58,6 +58,7 @@ function quantity(contribution::DomainContribution)
     x = coordinate_quantity(quadrature)
     dV = weight_quantity(quadrature)
     coefficient = GT.coefficient(contribution)
+    coefficient === nothing && return integrand(x)*dV
     alpha = uniform_quantity(coefficient)
     alpha*integrand(x)*dV
 end
@@ -115,11 +116,11 @@ function merge_contributions(contribs::Tuple)
 end
 
 function merge_contribution(a::DomainContribution,b::DomainContribution)
-    scaled(coefficient,f,x) = as_quantity(isone(coefficient) ? f(x) : coefficient*f(x))
+    scaled(coefficient,f,x) = as_quantity(coefficient === nothing ? f(x) : coefficient*f(x))
     fa,ca = a.integrand,a.coefficient
     fb,cb = b.integrand,b.coefficient
     integrand = x -> scaled(ca,fa,x) + scaled(cb,fb,x)
-    DomainContribution(integrand,a.quadrature,1)
+    DomainContribution(integrand,a.quadrature,nothing)
 end
 
 as_quantity(v::AbstractQuantity) = v
@@ -127,8 +128,8 @@ as_quantity(v) = uniform_quantity(v)
 
 function Base.:*(v::Number,int::Integral)
     contribs = map(GT.contributions(int)) do contribution
-        coefficient = v*GT.coefficient(contribution)
-        replace_coefficient(contribution,coefficient)
+        coefficient = GT.coefficient(contribution)
+        replace_coefficient(contribution,coefficient === nothing ? v : v*coefficient)
     end
     Integral(contribs)
 end

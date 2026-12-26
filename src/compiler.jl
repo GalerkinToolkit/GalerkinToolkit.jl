@@ -303,19 +303,31 @@ function expression(term::RefTerm)
     :($(container)[$(indices...)])
 end
 
-# Parametrizes all values in Leafs if they are in params.
+# Parametrizes all values in Leafs if they are in params. Parameters are recognized by their
+# value, so two parameters must not have the same one (GT.parameter makes them distinct).
+# TODO: Design gap: a plain number is no identity. With parameters=(2.0,), an update also replaces
+# every other 2.0 of the form, e.g. in x->s*(2.0*u(x)*v(x)) with s=2.0, and ignores the parameter
+# where the form computed with it before (2*s is the number 4.0): both give wrong values without
+# an error. GT.parameter(2.0) avoids both. Decide whether plain numbers stay allowed as parameters.
 function parametrize(term::AbstractTerm,params...)
-    pairs = map(enumerate(params)) do (i,param)
-        param=>Symbol("param_$i")
+    args = ntuple(i -> Symbol("param_$i"),length(params))
+    value_arg = IdDict{Any,Symbol}()
+    for (param,arg) in zip(params,args)
+        haskey(value_arg,param) && throw(ArgumentError(
+            "parameters $(value_arg[param]) and $arg have the same value and cannot be told " *
+            "apart in the form: use λ = GT.parameter(value) for each of them, in the form and " *
+            "in parameters=(λ,...)"))
+        value_arg[param] = arg
     end
-    args = map(last,pairs)
-    value_arg = IdDict{Any,Symbol}(pairs...)
     body = parametrize!(value_arg,term)
     lambda_term(body,args...)
 end
 
 function parametrize!(value_arg,term::LeafTerm)
-    if haskey(value_arg,term.value)
+    # Compile constants are literals of the compiler (e.g. a field number), which can be equal
+    # to a parameter; only a function can be both a compile constant and a parameter.
+    is_literal = is_compile_constant(term) && !(term.value isa Function)
+    if !is_literal && haskey(value_arg,term.value)
         value = value_arg[term.value]
         leaf_term(value;prototype=prototype(term))
     else
@@ -343,6 +355,46 @@ function capture(term::AbstractTerm)
     captured_args = map(last,captured_pairs)
     captured_term = lambda_term(body,captured_args...)
     captured_term, captured_values
+end
+
+# Form arguments read only the shape functions of their space, tabulated or not; the DOF IDs come
+# from the spaces of the assembly terms. So let the form arguments of equal spaces that were
+# created separately use the first of these spaces: the kernels of all terms then share one table,
+# and the passes share the values computed from it.
+# TODO: Equal tables that are not shared yet:
+# - a tensor-valued Lagrange space and the scalar space of the same order: the table of the scalar
+#   factor (TensorScalarFactor) has the values of the scalar space;
+# - a discrete field and a form argument of equal spaces that were created separately: a
+#   DiscreteFieldTerm also reads the DOF IDs of its space, so its space cannot be replaced; the
+#   space of the table would have to be a dependency of its own.
+# Sharing by the content of the table (function, reference space, points) would cover all cases.
+function share_form_argument_spaces(terms)
+    spaces = Any[]
+    function shared_space(space)
+        i = findfirst(other -> have_equal_shape_functions(other,space),spaces)
+        i === nothing || return spaces[i]
+        push!(spaces,space)
+        space
+    end
+    function visit(term)
+        dependencies = map(visit,GT.dependencies(term))
+        if term isa FormArgumentTerm
+            space = shared_space(value(dependencies[2]))
+            dependencies = Base.setindex(dependencies,leaf_term(space),2)
+        end
+        replace_dependencies(term,dependencies)
+    end
+    map(visit,terms)
+end
+
+# Same shape functions on the faces of one mesh. For Lagrange spaces, compare what their
+# reference spaces are made from (reference_spaces); the DOF numbering can differ.
+have_equal_shape_functions(a,b) = a === b
+function have_equal_shape_functions(a::LagrangeMeshSpace,b::LagrangeMeshSpace)
+    domain_a,domain_b = GT.domain(a),GT.domain(b)
+    GT.mesh(domain_a) === GT.mesh(domain_b) && num_dims(domain_a) == num_dims(domain_b) &&
+        is_reference_domain(domain_a) == is_reference_domain(domain_b) &&
+        all(f -> f(a) == f(b),(order,space_type,major,tensor_size))
 end
 
 # Capture several terms with one table, so that an object used by more than one
@@ -456,9 +508,6 @@ has_tensor_dofs(layouts) = any(layout -> first(layout) != 1,layouts)
 # component blocks, so the velocity-pressure pairs get 3 component blocks each although they
 # save none. Whether this costs time needs a measurement (A100) first; the templates would
 # need one layout per field pair.
-# TODO: Code generation of the 3D vector-valued DG Q1 skeleton integrand is slow (node,
-# component and side loops all unrolled). Measure it; the unrolling itself is to be decided
-# by the cost model of the threads-per-element work, not capped here.
 function integrand_component_savings(integrand,arguments...)
     symbols = map(first,arguments)
     indices = Set{Symbol}(Iterators.flatten(symbols))
@@ -490,7 +539,7 @@ function integrand_component_savings(integrand,arguments...)
     false
 end
 
-# Whether the node loops of all tensor-valued fields are unrolled (ast_loop_unroll).
+# Whether the node loops of all tensor-valued fields are unrolled (ast_finalize_node_loops).
 tensor_nodes_unrolled(layouts...) =
     all(layout -> first(layout) == 1 || last(layout) <= MAX_UNROLL_SIZE,Iterators.flatten(layouts))
 
@@ -581,17 +630,33 @@ function uniform_quantity(v;is_compile_constant=false)
     end
 end
 
+"""
+    parameter(v)
+
+Return `v` as a quantity for the parameters of a form. Without it, a number is recognized in
+the form by its value: `parameters=(2.0,)` replaces every `2.0` of the form. Each call returns
+a distinct parameter, also for equal values.
+
+    λ,μ = GT.parameter(1.0),GT.parameter(1.0)
+    a = (u,v) -> GT.∫(x -> λ*u(x)*v(x) + μ*(∇(u,x)⋅∇(v,x)), dΩ)
+    A,cache = GT.assemble_matrix(a,Float64,V,V;parameters=(λ,μ),reuse=Val(true))
+    GT.update_matrix!(A,cache;parameters=(GT.parameter(2.0),GT.parameter(3.0)))
+"""
 function parameter(v)
-    ParameterQuantity(v)
+    ParameterQuantity(v,Threads.atomic_add!(PARAMETER_COUNT,1))
 end
 
 function parameter(v::DiscreteField)
     v
 end
 
+# The id distinguishes parameters with equal values (parametrize).
 struct ParameterQuantity{A} <: AbstractQuantity
     value::A
+    id::Int
 end
+
+const PARAMETER_COUNT = Threads.Atomic{Int}(0)
 
 value(q::ParameterQuantity) = q.value
 
@@ -907,7 +972,7 @@ function term(uh::DiscreteField,opts)
         DiscreteFieldTerm((dependencies...,the_face_around_term))
     else
         face_around = :the_face_around
-        n_faces_around = leaf_term(2) # Hard coded! But OK in practice.
+        n_faces_around = leaf_term(2;is_compile_constant=true) # Hard coded! But OK in practice.
         dependencies = map(leaf_term,(f,uh,space,domain,face,face_around))
         SkeletonTerm(DiscreteFieldTerm(dependencies),n_faces_around,face_around)
     end
@@ -1954,7 +2019,8 @@ function fused_assembly_expression(terms,domains,parameters;workspaces=false,low
         lower_piece=(i,piece)->piece)
     active = findall(domain -> num_faces(domain) != 0,collect(domains))
     isempty(active) && return nothing,Any[],active
-    parametrized = map(i -> parametrize(terms[i],parameters...),active)
+    shared = share_form_argument_spaces([terms[i] for i in active])
+    parametrized = map(term -> parametrize(term,parameters...),shared)
     captured_terms,captured_values = capture_terms(parametrized)
     pieces = map(active,captured_terms) do i,captured
         expr = expression(captured)
@@ -2306,13 +2372,14 @@ function expression(term::VectorAssemblyTerm)
     body = generate_vector_assembly_template(term2, term.field_n_faces_around, (space, quadrature, alloc), loop_vars;
         npoints, contribution, scalar_type, field_dof_layouts = layouts, component_blocks)
 
-    non_unroll_loop_vars = Set([point])
+    non_unroll_loop_vars = Set([point,node])
     body_optimized = ast_optimize_with_options(body, non_unroll_loop_vars, options)
     if has_positions
         # Fields and components without contributions are neither accumulated nor scattered.
         body_optimized,_ = ast_reduce_element_blocks(body_optimized)
         body_optimized = substitute_element_csc_contribution_bases(body_optimized,alloc_prototype)
     end
+    body_optimized = ast_finalize_node_loops(body_optimized,face,(point,))
     expr = :($alloc_arg->$body_optimized)
 
     expr
@@ -2362,7 +2429,7 @@ function expression(term::MatrixAssemblyTerm)
     layouts_test = field_dof_layouts(prototype(term.space_test))
     tensor_dofs = has_tensor_dofs(layouts_trial) || has_tensor_dofs(layouts_test)
     is_element_csc = alloc_prototype isa MatrixAllocation && is_element_csc_allocation(alloc_prototype.allocation)
-    non_unroll_loop_vars = Set([point])
+    non_unroll_loop_vars = Set([point,node_trial,node_test])
     function optimized_body(component_blocks)
         element_values = :(be[$face_around_test,$face_around_trial,$field_test,$field_trial])
         components = nothing
@@ -2402,7 +2469,7 @@ function expression(term::MatrixAssemblyTerm)
          integrand_component_savings(term2,
             ((face_around_test,field_test,component_test),layouts_test,term.field_n_faces_around_test),
             ((face_around_trial,field_trial,component_trial),layouts_trial,term.field_n_faces_around_trial)))
-    body_optimized = optimized_body(component_blocks)
+    body_optimized = ast_finalize_node_loops(optimized_body(component_blocks),face,(point,))
     # display(body_optimized)
     # Empty domains are excluded before lowering (fused_assembly_expression).
     expr = quote

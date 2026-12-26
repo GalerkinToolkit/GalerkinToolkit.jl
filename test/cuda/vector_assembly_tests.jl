@@ -198,6 +198,25 @@ end
     @test_throws ArgumentError GT.assemble_vector(v->GT.∫(x->q⋅v(x),measure),Float64,V;execution,parameters=(q,))
 end
 
+@testset "CUDA parameters equal to other values of the form" begin
+    # As in compiler_tests.jl: an integer equal to a literal of the compiler (field and face
+    # numbers), and two parameters with the same value.
+    mesh = sheared_mesh(2,3,false)
+    omega = GT.interior(mesh)
+    measure = GT.measure(omega,2)
+    skeleton_measure = GT.measure(GT.skeleton(mesh),2)
+    V = GT.lagrange_space(omega,1)
+    volume(s,t) = (u,v)->GT.∫(x->s*(u(x)*v(x))+t*(∇(u,x)⋅∇(v,x)),measure)
+    skeleton(s,t) = (u,v)->GT.∫(x->s*(u[1](x)*v[2](x))+t*(u[2](x)*v[2](x)),skeleton_measure)
+    P = GT.parameter
+    for form in (volume,skeleton), (p,q) in (((1,2),(5,7)),((P(1.0),P(1.0)),(P(3.0),P(5.0))))
+        A,cache = GT.assemble_matrix(form(p...),Float64,V,V;execution=GT.CUDAExecution(),parameters=p,reuse=Val(true))
+        @test SparseMatrixCSC(A) ≈ GT.assemble_matrix(form(p...),Float64,V,V) rtol=1e-12
+        GT.update_matrix!(A,cache;parameters=q)
+        @test SparseMatrixCSC(A) ≈ GT.assemble_matrix(form(q...),Float64,V,V) rtol=1e-12
+    end
+end
+
 @testset "CUDA components and fields without contributions" begin
     # Element vectors of the contributing components only, with strided positions.
     mesh = sheared_mesh(3,2,false)

@@ -115,14 +115,11 @@ end
 
 const leaf_dot_lhs = Set([:GT, :GalerkinToolkit, :ForwardDiff])
 
-function ast_is_leaf(t)
-    if length(ast_children(t)) == 0 
-        true
-    elseif (t.head == :.) && ast_is_leaf(t.args[1]) && (t.args[1] in leaf_dot_lhs) && (t.args[2] isa QuoteNode) # ForwardDiff.gradient, GT.domain, ...
-        true
-    else 
-        false
-    end
+ast_is_leaf(t) = true
+function ast_is_leaf(t::Expr)
+    isempty(t.args) && return true
+    # ForwardDiff.gradient, GT.domain, ...
+    t.head === :. && ast_is_leaf(t.args[1]) && (t.args[1] in leaf_dot_lhs) && (t.args[2] isa QuoteNode)
 end
 
 function ast_is_number(t)
@@ -216,6 +213,21 @@ end
 
 function ast_replace_children(t, args...)
     Expr(t.head, args...)
+end
+
+# Map over children into a Vector{Any} (no widening of the element type), and an expression that
+# owns this vector (no splatting): the passes spend most of their time rebuilding expressions.
+function ast_map(f::F, children::Vector{Any}) where F
+    result = Vector{Any}(undef,length(children))
+    for i in eachindex(children)
+        result[i] = f(children[i])
+    end
+    result
+end
+function ast_expr_from(head::Symbol, children::Vector{Any})
+    e = Expr(head)
+    e.args = children
+    e
 end
 
 function ast_block_append_statements!(block, stmts...)
@@ -1314,7 +1326,10 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
     # array reuse matching
     name_arrayinfo = Dict() # name -> array info 
     hash_arrayinfo = Dict() # reuse hash -> array info
-    # array info is a named tuple (;name, summary, index_placeholders, index_ranges, reuse_key)
+    # array info is a named tuple (;name, summary, index_placeholders, index_ranges, reuse_key, open_indices)
+    # open_indices: position => loop variable of the indices whose filling loop has not ended.
+    # Other entries along such an index are not written yet, so only that entry can be loaded.
+    open_index_logs = [[]] # (open_indices, position) to remove at the end of each loop
 
     undo_logs = [[]] # TODO: use another flag for undo logs. now it uses nothing to label undo.
     delay_cache_scalar = [[]]
@@ -1507,8 +1522,6 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
         if (array.summary[1] != summary[1]) || length(array.summary[3]) != length(summary[3])
             return nothing
         end
-        # array = (;name, summary, index_placeholders, index_ranges, reuse_key)
-
         load_indices = Vector{Any}(undef,length(array.index_placeholders))
         array_placeholders_idx = Dict()
         for i in 1:length(array.index_placeholders)
@@ -1531,6 +1544,7 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
                 end
             end
         end
+        all(((position,loop_var),) -> load_indices[position] == loop_var,array.open_indices) || return nothing
 
         return ast_index(array.name, load_indices...)
     end
@@ -1644,7 +1658,13 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
         end
 
         reuse_key = array_reuse_key(summary, index_placeholders, index_ranges)
-        array = (;name, summary, index_placeholders, index_ranges, reuse_key)
+        open_indices = Dict{Int,Any}()
+        for (position,placeholder) in enumerate(index_placeholders)
+            loop_var = summary[3][placeholder][1]
+            open_indices[position] = loop_var
+            push!(open_index_logs[loopvar_info[loop_var][1]+1],(open_indices,position))
+        end
+        array = (;name, summary, index_placeholders, index_ranges, reuse_key, open_indices)
         name_arrayinfo[name] = array
         hash_arrayinfo[reuse_key] = array
         fixed_depth = 0
@@ -1662,6 +1682,10 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
         return array
     end
 
+
+    # A load at a loop index, e.g. of a table: storing the value in a new array saves nothing,
+    # since a load of that array costs the same.
+    is_loop_load(rhs) = ast_is_index(rhs) && any(i -> haskey(loopvar_info,i),ast_children(rhs)[2:end])
 
     function set_scalar!(var::Symbol, summary)
         old = get(var_summary, var, nothing)
@@ -1721,6 +1745,7 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
             push!(undo_logs, [])
             push!(delay_cache_scalar, [])
             push!(array_scope_logs, Set{Any}())
+            push!(open_index_logs, [])
             body_block = []
             ast_array_cse_impl(ast_loop_body(node), body_block)
             new_body = ast_block(body_block)
@@ -1734,6 +1759,7 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
                 end
             end
             pop!(array_scope_logs)
+            foreach(((open_indices,position),) -> delete!(open_indices,position),pop!(open_index_logs))
 
             delete!(loopvar_info, loop_index)
             pop!(loop_vars)
@@ -1765,7 +1791,7 @@ function ast_array_cse(ast, var_count = 0, loop_var_maxlength = Dict();
                     if forward_copies && get(definitions,lhs,nothing) !== nothing
                         definitions[lhs] = rhs2
                     end
-                    if !reused && direct_load(rhs2) === nothing
+                    if !reused && direct_load(rhs2) === nothing && !is_loop_load(rhs2)
                         cache_scalar!(lhs,rhs2,summary,result_block)
                     end
                 end
@@ -1947,10 +1973,10 @@ function ast_flatten(ast, var_count_init = 0)
             ast_block_append_statements!(block, expr)
             return lhs
         else # function calls or indexing
-            args = map(ast_children(node)) do arg 
+            args = ast_map(ast_children(node)) do arg
                 ast_flatten_impl!(arg, block, expr_var)
             end
-            new_expr = ast_replace_children(node, args...)
+            new_expr = ast_expr_from(ast_head(node), args)
             if genereate_var_mode > 0
                 return new_expr
             elseif genereate_var_mode == -1
@@ -2001,12 +2027,19 @@ function ast_constant_folding(ast)
     accumulate_vars = ast_accumulate_vars(ast)
     explicit_iterables = Dict()
 
+    # Hash only leaves, unless an indexed entry is zero: hashing the subtrees of all nodes is slow.
+    nonleaf_zero_vars = Ref(false)
+    in_zero_vars(t) = (ast_is_leaf(t) || nonleaf_zero_vars[]) && haskey(zero_vars,t)
+    function set_zero_var!(lhs,value)
+        ast_is_leaf(lhs) || (nonleaf_zero_vars[] = true)
+        zero_vars[lhs] = value
+    end
     function is_zero(t)
-        haskey(zero_vars, t) || ast_is_zero(t)
+        in_zero_vars(t) || ast_is_zero(t)
     end
 
     function get_zero_proto(t)
-        if haskey(zero_vars, t)
+        if in_zero_vars(t)
             ast_children(zero_vars[t])[2]
         elseif ast_is_zero(t) && ast_is_call(t)
             ast_children(t)[2]
@@ -2016,10 +2049,8 @@ function ast_constant_folding(ast)
     end
 
     function ast_constant_folding_impl(node, is_lhs=false)
-        if (!is_lhs) && haskey(lhs_constants, node)
-            return lhs_constants[node]
-        elseif ast_is_leaf(node)
-            return node
+        if ast_is_leaf(node)
+            return is_lhs ? node : get(lhs_constants,node,node)
         else
             
             head = ast_head(node)
@@ -2027,15 +2058,15 @@ function ast_constant_folding(ast)
             args_1 = if ast_is_definition(node) || ast_is_incremental(node)
                 (ast_constant_folding_impl(args_0[1], true), map(x -> ast_constant_folding_impl(x, false), args_0[2:end])...)
             else 
-                map(x -> ast_constant_folding_impl(x, false), args_0)
+                ast_map(x -> ast_constant_folding_impl(x, false), args_0)
             end
             args = ast_is_block(args_1) ? filter(x -> x !== nothing, args_1) : args_1
 
             if ast_is_definition(node)  && !(ast_lhs(node) in accumulate_vars)
                 if ast_is_call(args[2]) && (ast_children(args[2])[1] in zero_calls)
-                    zero_vars[ast_lhs(node)] = args[2]
-                elseif haskey(zero_vars, ast_rhs(node))
-                    zero_vars[ast_lhs(node)] = zero_vars[ast_rhs(node)]
+                    set_zero_var!(ast_lhs(node),args[2])
+                elseif in_zero_vars(ast_rhs(node))
+                    set_zero_var!(ast_lhs(node),zero_vars[ast_rhs(node)])
                 else
                     delete!(zero_vars, ast_lhs(node))
                 end
@@ -2120,7 +2151,7 @@ function ast_constant_folding(ast)
                     end
                 end
             end
-            return ast_expr(head, args...) 
+            return args isa Vector{Any} ? ast_expr_from(head, args) : ast_expr(head, args...)
         end
     
     end
@@ -2141,188 +2172,193 @@ end
 # topo sort 
 
 
+# TODO: This limit per loop is the same for all backends and forms. Choose it with a cost model or
+# auto-tuning, e.g. on the GPU the longer inner loops of 3D Q3 profit from unrolling, but those of
+# 3D Q2 elasticity or load vectors do not.
 const MAX_UNROLL_SIZE = 10
 
-# assuming that the loop range of unrolled loops are all constant integers
-# Keep loops whose indices are in non_unroll_loop_vars, even with short literal bounds.
-function ast_loop_unroll(ast, non_unroll_loop_vars = ())
-    unroll_indices = []
-    loop_var_unrolled_val = Dict()
-    loop_vars = Set()
-    var_unrolled = Dict()
+# A unique name for the copy of a variable for these literal indices, e.g. be_1_2__7.
+unrolled_name(variable,literals) = ast_leaf(codegen_name(join((ast_string(variable),literals...),"_")))
 
-    function replace_var_unroll(node)
+# Used twice: at the start of the pipelines for the loops over fields, faces around and components, which selects the terms
+# of each of them (masks) in ast_constant_folding, and with `element` as one of the last passes for the node loops, which stay
+# loops in all passes in between (ast_finalize_node_loops).
+# Unroll the loops with a literal number of at most MAX_UNROLL_SIZE iterations, except those with an index in `keep`.
+# With `element`, only loops inside the loop over `element`, from the innermost loops on: a loop around a loop that
+# stays is not unrolled. An unrolled loop is one block (ast_flatten shares temporaries within it). Each iteration
+# defines its own variables, which must not carry values between iterations of a loop that stays (accumulations are
+# written with +=).
+function ast_loop_unroll(ast,keep = ();element = nothing)
+    function is_short(loop)
+        n = ast_loop_signature_upperbound(loop)
+        ast_is_number(n) && ast_leaf_value(n) <= MAX_UNROLL_SIZE && !(ast_loop_index(loop) in keep)
+    end
+    contains_only_short_loops(node) = ast_is_leaf(node) ||
+        (!ast_is_loop(node) || is_short(node)) && all(contains_only_short_loops,ast_children(node))
+    # The literals of unrolled loop indices and the current names of the variables defined in unrolled loops.
+    values = Dict{Any,Any}()
+    iterations = Int[] # of the enclosing unrolled loops
+    function visit(node,in_element)
         if ast_is_leaf(node)
-            if haskey(loop_var_unrolled_val, node)
-                loop_var_unrolled_val[node]
-            elseif node in loop_vars
-                node
-            elseif haskey(var_unrolled, node)
-                return var_unrolled[node]
-            else
-                node
-            end
-        else
-            if ast_is_definition(node) && ast_is_leaf(ast_lhs(node))
-                lhs = ast_lhs(node)
-                suffix = map(x -> "_$x", unroll_indices)
-                new_lhs_str = string(ast_string(lhs), suffix...)
-                new_lhs = ast_leaf(Symbol(new_lhs_str))
-                var_unrolled[lhs] = new_lhs
-                new_rhs = replace_var_unroll(ast_rhs(node))
-                ast_definition(new_lhs, new_rhs)
-            else
-                children = map(replace_var_unroll, ast_children(node))
-                ast_replace_children(node, children...)
-            end
-        end
-    end
-
-    # unroll_indices: a list of unroll index values. this is used to generate the suffix
-    # loop_var_unrolled_val: a dict unroll index to the unrolled value. this is used to inline the loop var.
-    function ast_loop_unroll_impl(node)
-        if ast_is_block(node)
-            children = map(ast_loop_unroll_impl, ast_children(node))
-            ast_block(children)
+            get(values,node,node)
+        elseif ast_head(node) === :quote
+            node
+        elseif ast_is_block(node)
+            ast_block(ast_map(child -> visit(child,in_element),ast_children(node)))
         elseif ast_is_loop(node)
-            loop_var = ast_loop_index(node)
-            loop_signature = ast_loop_signature(node)
-            body = ast_loop_body(node)
-            range = ast_loop_signature_upperbound(node)
-            if !(loop_var in non_unroll_loop_vars) &&
-                    ast_is_number(range) && ast_leaf_value(range) <= MAX_UNROLL_SIZE
-                result = ast_block()
-                range = ast_leaf_value(range)
-                push!(unroll_indices, 1)
-                for i in 1:range 
-                    unroll_indices[end] = i
-                    loop_var_unrolled_val[loop_var] = i
-                    code = ast_loop_unroll_impl(body)
-                    ast_block_append_statements!(result, ast_children(code)...)
+            index,body = ast_loop_index(node),ast_loop_body(node)
+            if is_short(node) && (element === nothing || in_element && contains_only_short_loops(body))
+                block = ast_block()
+                push!(iterations,0)
+                for i in 1:ast_leaf_value(ast_loop_signature_upperbound(node))
+                    iterations[end] = i
+                    values[index] = ast_leaf(i)
+                    ast_block_append_statements!(block,ast_children(visit(body,in_element))...)
                 end
-                delete!(loop_var_unrolled_val, loop_var)
-                pop!(unroll_indices)
-                return result
+                pop!(iterations)
+                delete!(values,index)
+                block
             else
-                push!(loop_vars, loop_var)
-                new_body = ast_loop_unroll_impl(body)
-                new_range = ast_loop_unroll_impl(ast_rhs(loop_signature))
-                new_signature = ast_definition(loop_var, new_range)
-                pop!(loop_vars, loop_var)
-                ast_for(new_signature, new_body)
+                range = visit(ast_rhs(ast_loop_signature(node)),in_element)
+                ast_for(ast_definition(index,range),visit(body,in_element || index == element))
             end
+        elseif !isempty(iterations) && ast_is_definition(node) && ast_is_leaf(ast_lhs(node))
+            rhs = visit(ast_rhs(node),in_element)
+            name = unrolled_name(ast_lhs(node),iterations)
+            values[ast_lhs(node)] = name
+            ast_definition(name,rhs)
         else
-            new_expr = replace_var_unroll(node)
+            ast_expr_from(ast_head(node),ast_map(child -> visit(child,in_element),ast_children(node)))
         end
     end
-
-    ast_loop_unroll_impl(ast)
+    visit(ast,false)
 end
 
-# scalar replacement: a[1] -> a_1
+# Replace a local array by scalars, which stay in registers, or by smaller arrays:
+# - One scalar per entry if every read of an entry follows a write with the same indices (literals, or indices of
+#   enclosing loops) in the same loop body or in one around it. If all writes of an entry are in one loop body, each
+#   of them defines a new scalar, so that later passes see variables that are defined once.
+# - Otherwise, one array per value of the dimensions in which all accesses have literal indices: a[i,2] -> a_2[i].
+# Arrays that are used as a whole or defined more than once stay. Reads before the allocation
+# do not count: they are prototypes of ast_tabulate (proto = a[1]), which are dead once their arrays are scalars.
 function ast_array_unroll(ast)
-    array_def = Dict() # the last n elements represent the array shape
-    array_unroll_indices = Dict()
-    array_unroll_vars = Dict()
-
-    function identify_array_unrolls(node)
-        if ast_is_index(node) && ast_is_leaf(ast_children(node)[1])
-            # usage of arrays
-            children = ast_children(node)
-            var = children[1]
-            indexing = children[2:end]
-            unroll_mask = map(x -> ast_is_number(x) ? ast_leaf_value(x) : 0, indexing)
-            if haskey(array_unroll_indices, var)
-                array_unroll_indices[var] = map((x, y) -> (x == 0 || y == 0) ? 0 : max(x, y), array_unroll_indices[var], unroll_mask)
-            else
-                array_unroll_indices[var] = unroll_mask
-            end
-        elseif ast_is_definition(node) && ast_is_call(ast_rhs(node)) && ast_is_alloc(ast_rhs(node))
-            # definition of arrays. assuming that the last n args represent the array shape
-            lhs = ast_lhs(node)
-            array_def[lhs] = ast_rhs(node) 
-        else
-            map(identify_array_unrolls, ast_children(node))
-        end
+    is_allocation(node) = ast_is_definition(node) && ast_is_leaf(ast_lhs(node)) &&
+        ast_is_call(ast_rhs(node)) && ast_is_alloc(ast_rhs(node))
+    definitions = Dict{Any,Vector{Any}}() # variable => its definitions and increments
+    function collect_definitions!(node)
+        ast_is_leaf(node) && return
+        (ast_is_definition(node) || ast_is_incremental(node)) && ast_is_leaf(ast_lhs(node)) &&
+            push!(get!(Vector{Any},definitions,ast_lhs(node)),node)
+        foreach(collect_definitions!,ast_children(node))
     end
+    collect_definitions!(ast)
+    is_defined_once(variable) = length(definitions[variable]) == 1
+    arrays = Set(variable for (variable,nodes) in definitions if is_defined_once(variable) && is_allocation(only(nodes)))
+    is_entry(node) = ast_is_index(node) && ast_children(node)[1] in arrays
 
-    function ast_array_unroll_impl(node, is_def = false)
-        if ast_is_index(node) && ast_is_leaf(ast_children(node)[1]) && haskey(array_def, ast_children(node)[1])
-            # usage
-            var = ast_children(node)[1]
-
-            unroll_indices_mask = array_unroll_indices[var]
-            len = length(unroll_indices_mask)
-            old_indices = ast_children(node)[2:end]
-            new_indices = [old_indices[i] for i in 1:len if unroll_indices_mask[i] == 0]
-            unrolled_indices = [old_indices[i] for i in 1:len if unroll_indices_mask[i] != 0]
-            
-            var_str = ast_string(var)
-            suffix_str = ["_$(i)" for i in unrolled_indices]
-            new_var_str = string(var_str, suffix_str...)
-            new_var = ast_leaf(Symbol(new_var_str))
-            if length(new_indices) > 0
-                return ast_index(new_var, new_indices...)
-            elseif haskey(array_unroll_vars, new_var)
-                if is_def
-                   array_unroll_vars[new_var] += 1
-                end
-                return ast_leaf(Symbol(string(new_var_str, "_", array_unroll_vars[new_var])))
-            else
-                if is_def
-                   array_unroll_vars[new_var] = 1 
-                   return ast_leaf(Symbol(string(new_var_str, "_", array_unroll_vars[new_var])))
+    # Accesses in the order of execution. A read before a write leaves the array in `arrays`, but not in `scalar`.
+    scalar = copy(arrays)
+    entries = Dict{Any,Vector{Any}}() # array => index vectors of its accesses
+    bodies = [0]; nbodies = Ref(0) # enclosing loop bodies
+    writes = Dict{Any,Vector{Int}}() # entry => loop bodies of its writes
+    increments = Set{Any}() # incremented entries
+    allocated = Set{Any}() # arrays with an allocation before the current statement
+    function access!(node)
+        array,indices... = ast_children(node)
+        push!(get!(Vector{Any},entries,array),indices)
+        foreach(read!,indices)
+    end
+    function read!(node)
+        if ast_is_leaf(node)
+            delete!(arrays,node)
+        elseif is_entry(node)
+            array = ast_children(node)[1]
+            array in allocated && !any(in(bodies),get(writes,node,())) && delete!(scalar,array)
+            access!(node)
+        elseif ast_is_loop(node)
+            read!(ast_loop_signature_upperbound(node))
+            push!(bodies,nbodies[] += 1); read!(ast_loop_body(node)); pop!(bodies)
+        elseif is_allocation(node) && ast_lhs(node) in arrays
+            foreach(read!,ast_children(ast_rhs(node))[2:end])
+            push!(allocated,ast_lhs(node))
+        elseif ast_is_definition(node) || ast_is_incremental(node)
+            lhs = ast_lhs(node)
+            read!(ast_rhs(node))
+            if is_entry(lhs)
+                if ast_is_incremental(node)
+                    read!(lhs); push!(increments,lhs)
                 else
-                    return new_var
+                    access!(lhs); push!(get!(Vector{Int},writes,lhs),last(bodies))
                 end
-                
+            elseif !ast_is_leaf(lhs)
+                read!(lhs)
             end
+        elseif ast_head(node) !== :quote
+            foreach(read!,ast_children(node))
+        end
+        nothing
+    end
+    read!(ast)
+    intersect!(scalar,arrays)
+    literal_dims = Dict{Any,BitVector}()
+    for array in setdiff(arrays,scalar)
+        haskey(entries,array) || continue
+        dims = [all(indices -> ast_is_number(indices[d]),entries[array]) for d in eachindex(first(entries[array]))]
+        any(dims) && !all(dims) && (literal_dims[array] = dims)
+    end
+    (isempty(scalar) && isempty(literal_dims)) && return ast
 
-        elseif ast_is_definition(node) && haskey(array_def, ast_lhs(node)) && haskey(array_unroll_indices, ast_lhs(node))
-            # definition of arrays. assuming that the last n args represent the array shape
-            lhs = ast_lhs(node)
-            rhs = array_def[lhs]
-            unroll_indices = array_unroll_indices[lhs]
-            len = length(unroll_indices)
-            old_indices = ast_children(rhs)[end-len+1:end]
-            alloc_indices = [old_indices[i] for i in 1:len if unroll_indices[i] == 0]
-            unrolled_max_indices = filter(x ->x > 0, unroll_indices)
-            new_rhs_children = [ast_children(rhs)[1:end-len]..., alloc_indices...]
-            new_rhs = ast_replace_children(rhs, new_rhs_children...)
-            
-            if all(x -> x > 0, unroll_indices)
-                return nothing
-            elseif any(x -> x > 0, unroll_indices)
-                result = ast_block()
-                ranges = [1:i for i in unrolled_max_indices]
-                for i in CartesianIndices((ranges...,))
-                    suffices = ["_$(i[j])" for j in 1:length(unrolled_max_indices)]
-                    lhs_str = ast_string(lhs)
-                    new_lhs_str = string(lhs_str, suffices...)
-                    new_lhs = ast_leaf(Symbol(new_lhs_str))
-                    stmt = ast_definition(new_lhs, new_rhs)
-                    ast_block_append_statements!(result, stmt)
+    names = Dict{Any,Any}() # entry => current scalar, or (array, literal indices) => smaller array
+    copies = Dict{Any,Any}() # variable defined as a copy of a scalar => scalar
+    scalar_name(entry) = unrolled_name(ast_children(entry)[1],filter(ast_is_number,ast_children(entry)[2:end]))
+    # Does the current scalar of the entry keep its value?
+    is_constant(entry) = !(entry in increments) && allequal(writes[entry])
+    function smaller_array(array,indices)
+        literals = indices[literal_dims[array]]
+        get!(() -> unrolled_name(array,literals),names,(array,literals))
+    end
+    function rewrite(node)
+        if ast_is_leaf(node)
+            get(copies,node,node)
+        elseif ast_head(node) === :quote
+            node
+        elseif is_entry(node) && ast_children(node)[1] in scalar
+            get!(() -> scalar_name(node),names,node)
+        elseif is_entry(node) && haskey(literal_dims,ast_children(node)[1])
+            array,indices... = ast_children(node)
+            rest = map(rewrite,indices[.!literal_dims[array]])
+            ast_index(smaller_array(array,indices),rest...)
+        elseif ast_is_block(node)
+            block = ast_block()
+            for child in ast_children(node)
+                array = is_allocation(child) ? ast_lhs(child) : nothing
+                if array in scalar || array in arrays && !haskey(entries,array)
+                    continue
+                elseif haskey(literal_dims,array)
+                    dims = literal_dims[array]
+                    call = ast_children(ast_rhs(child)); n = length(call)-length(dims) # the shape comes last
+                    shape = map(rewrite,call[n+1:end][.!dims])
+                    for indices in unique(indices -> indices[dims],entries[array])
+                        ast_block_append_statements!(block,ast_definition(smaller_array(array,indices),
+                            ast_replace_children(ast_rhs(child),call[1:n]...,shape...)))
+                    end
+                elseif ast_is_definition(child) && is_entry(ast_lhs(child)) && ast_children(ast_lhs(child))[1] in scalar
+                    entry,rhs = ast_lhs(child),rewrite(ast_rhs(child))
+                    allequal(writes[entry]) && delete!(names,entry) # a new scalar
+                    ast_block_append_statements!(block,ast_definition(rewrite(entry),rhs))
+                elseif ast_is_definition(child) && ast_is_leaf(ast_lhs(child)) && is_entry(ast_rhs(child)) &&
+                        ast_children(ast_rhs(child))[1] in scalar && is_constant(ast_rhs(child)) && is_defined_once(ast_lhs(child))
+                    copies[ast_lhs(child)] = rewrite(ast_rhs(child))
+                else
+                    ast_block_append_statements!(block,rewrite(child))
                 end
-                
-                return result
-            else
-                return node
-            end             
-        elseif ast_is_leaf(node)
-            return node
-        else
-            children = map(ast_array_unroll_impl, ast_children(node))
-            if ast_is_definition(node) && ast_is_index(ast_lhs(node)) && ast_is_leaf(children[1])
-                new_symbol = ast_array_unroll_impl(ast_children(node)[1], true)
-                ast_replace_children(node, new_symbol, children[2])
-            else
-                ast_replace_children(node, children...)
             end
+            block
+        else
+            ast_expr_from(ast_head(node),ast_map(rewrite,ast_children(node)))
         end
     end
-
-    identify_array_unrolls(ast)
-    ast_array_unroll_impl(ast)
+    rewrite(ast)
 end
 
 
@@ -3468,3 +3504,97 @@ function ast_lift_blocks(ast)
     isempty(definitions) ? value : Expr(:block,definitions...,value)
 end
 # End of AI-generated compiler passes.
+
+# Last passes on the optimized body of an assembly kernel, on the loops inside the loop over
+# `element`: fuse the node loops, unroll the short ones, and keep their arrays in scalars.
+# `keep`: indices of loops that are not unrolled (the quadrature points).
+function ast_finalize_node_loops(ast,element,keep)
+    ast_loop_unroll(ast_fuse_loops(ast),keep;element) |> ast_array_unroll |> ast_remove_dead_code
+end
+
+# Fuse consecutive loops with the same index and length if the second one reads an array that the
+# first one fills, so that ast_array_unroll can remove the array. E.g. the node loops of two
+# fields with the same shape functions, where ast_array_cse stores the common values of the first
+# loop for the second one. Other loops stay separate: e.g. fusing the loops of the element blocks
+# of a skeleton integral saves no array and prevents their vectorization on the CPU.
+# Two loops can be fused if every variable that one of them writes and the other one uses is an
+# array that both access only at the loop index, in the same dimension: then each iteration of
+# the second loop depends only on the same iteration of the first one. Definitions of scalars
+# between the loops move before the fused loop.
+function ast_fuse_loops(ast)
+    # written, used: variable => index tuples of its accesses, nothing for a use as a whole
+    function add_uses!(used,node)
+        if ast_is_leaf(node)
+            push!(get!(Set{Any},used,node),nothing)
+        elseif ast_is_index(node) && ast_is_leaf(ast_children(node)[1])
+            array,indices... = ast_children(node)
+            push!(get!(Set{Any},used,array),Tuple(indices))
+            foreach(i -> add_uses!(used,i),indices)
+        elseif ast_head(node) !== :quote
+            foreach(child -> add_uses!(used,child),ast_children(node))
+        end
+    end
+    function add_statement!(written,used,node)
+        if ast_is_block(node)
+            foreach(child -> add_statement!(written,used,child),ast_children(node))
+        elseif ast_is_loop(node)
+            add_uses!(used,ast_loop_signature_upperbound(node))
+            add_statement!(written,used,ast_loop_body(node))
+        elseif ast_is_definition(node) || ast_is_incremental(node)
+            lhs = ast_lhs(node)
+            variable,entry = ast_is_index(lhs) ? (ast_children(lhs)[1],Tuple(ast_children(lhs)[2:end])) : (lhs,nothing)
+            push!(get!(Set{Any},written,variable),entry)
+            add_uses!(used,lhs)
+            add_uses!(used,ast_rhs(node))
+        else # e.g. a call, which can write its arguments
+            add_uses!(written,node)
+            add_uses!(used,node)
+        end
+    end
+    function accesses(statements)
+        written,used = Dict{Any,Set{Any}}(),Dict{Any,Set{Any}}()
+        foreach(node -> add_statement!(written,used,node),statements)
+        written,used
+    end
+    function is_fusible(a,b)
+        index,length_a = ast_loop_index(a),ast_loop_signature_upperbound(a)
+        index == ast_loop_index(b) && ast_is_number(length_a) &&
+            length_a == ast_loop_signature_upperbound(b) || return false
+        (written_a,used_a),(written_b,used_b) = accesses((ast_loop_body(a),)),accesses((ast_loop_body(b),))
+        any(variable -> haskey(used_b,variable) && !haskey(written_b,variable),keys(written_a)) || return false
+        for (written,used) in ((written_a,used_b),(written_b,used_a)), variable in keys(written)
+            variable != index && haskey(used,variable) || continue
+            entries = union(used_a[variable],used_b[variable])
+            nothing in entries && return false
+            any(d -> all(i -> d <= length(i) && i[d] == index,entries),eachindex(first(entries))) || return false
+        end
+        true
+    end
+    is_scalar_definition(node) = ast_is_definition(node) && ast_is_leaf(ast_lhs(node))
+    # Can the statements after a loop move before it?
+    function is_movable(statements,loop)
+        isempty(statements) && return true
+        all(is_scalar_definition,statements) || return false
+        written,_ = accesses((ast_loop_body(loop),))
+        _,used = accesses(statements)
+        !any(variable -> haskey(written,variable),keys(used))
+    end
+    function visit(node)
+        (ast_is_leaf(node) || ast_head(node) === :quote) && return node
+        ast_is_block(node) || return ast_replace_children(node,map(visit,ast_children(node))...)
+        statements = Any[]
+        for child in ast_children(node)
+            k = ast_is_loop(child) ? findlast(ast_is_loop,statements) : nothing
+            if k !== nothing && is_fusible(statements[k],child) && is_movable(statements[k+1:end],statements[k])
+                first_loop = popat!(statements,k)
+                body = ast_block(vcat(collect(ast_children(ast_loop_body(first_loop))),
+                    collect(ast_children(ast_loop_body(child)))))
+                push!(statements,ast_for(ast_loop_signature(first_loop),body))
+            else
+                push!(statements,child)
+            end
+        end
+        ast_block(map(visit,statements))
+    end
+    visit(ast)
+end

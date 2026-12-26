@@ -508,7 +508,7 @@ function jacobian_sum_body_expr(Di, Dj, z, nlnodes; is_simplex=false, gathered=f
     end
 
     if unroll_nodes
-        loop = ast_loop_unroll(loop)
+        loop = with_codegen_names(() -> ast_loop_unroll(loop))
     end
     push!(result.args, loop)
     push!(result.args, :(SMatrix{$Di, $Dj}($(symbols...))) )
