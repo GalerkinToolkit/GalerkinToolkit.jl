@@ -1499,7 +1499,7 @@ end
 #    :(form_argument_accessor($f,$space,$quadrature,$the_field)($face,$the_face_around)($point)($dof,$field,$face_around))
 #end
 
-# A Lagrange or Raviart-Thomas field is lowered like a form argument: its coefficients at
+# A Lagrange, Raviart-Thomas or Nédélec field is lowered like a form argument: its coefficients at
 # the DOFs of the cell are gathered once per element (field_dof_values does not depend on
 # the point) and combined with the reference tabulation at each point. The location gives
 # the cell, the table column and the Jacobian, so traces (boundary, skeleton) and fields on
@@ -1515,8 +1515,8 @@ function expression_TabulatedTerm(parent::DiscreteFieldTerm,quadrature,point,Q)
         # There is no integration data for meshes with several types of cells or faces, so
         # forms cannot be assembled on them, but fields can be plotted (`sample`). This is
         # the only use of the accessors in generated code.
-        V isa RaviartThomasMeshSpace && throw(ArgumentError(
-            "Raviart-Thomas fields require a mesh with one type of cells and faces"))
+        is_piola_map(shape_function_map(V)) && throw(ArgumentError(
+            "Raviart-Thomas and Nédélec fields require a mesh with one type of cells and faces"))
         return :(discrete_field_accessor($(expression(f)),$(expression(uh)),$quadrature)(
             $(expression(face)),$(expression(face_around)))($point))
     end
@@ -1532,18 +1532,18 @@ function expression_TabulatedTerm(parent::DiscreteFieldTerm,quadrature,point,Q)
     cell = location_cell_expr(mesh_expr,d,location)
     values = :(field_dof_values(face_dofs(DOFData($V_expr)),$cell,
         free_values($uh_expr),dirichlet_values($uh_expr),$(Val(C)),$(Val(N))))
-    is_piola_mapped = V isa RaviartThomasMeshSpace && is_physical_domain(GT.domain(V))
-    if is_piola_mapped
+    shape_map = is_physical_domain(GT.domain(V)) ? shape_function_map(V) : IdentityShapeMap()
+    if shape_map isa ContravariantPiolaMap
         values = :(signed_dof_values($values,$(dof_signs_expr(V_expr)),$cell))
     end
     table_func = is_tensor ? :(tensor_scalar_factor($func)) : func
     table = :(reference_tabulator(space_integration_data($table_func,$V_expr,$quadrature)))
-    s = :(field_point_value($values,$table,$(table_point_expr(Q,mesh_expr,location,point))))
+    s = :(field_point_value($values,$table,$(shape_table_point_expr(V,Q,mesh_expr,V_expr,location,point))))
     if is_tensor && func === value && length(tensor_size(V)) > 1
         s = :(tensor_from_components($s,$(Val(tensor_size(V))))) # e.g. a matrix-valued field
     end
     J = jacobian_expr(mesh,Q,mesh_expr,quadrature,location,point)
-    is_piola_mapped && return piola_expr(func,s,mesh,V,J)
+    is_piola_map(shape_map) && return piola_expr(shape_map,func,s,mesh,V,J)
     (is_reference_domain(GT.domain(V)) || func === value) && return s
     modif_expr(func,s,inverse_jacobian_expr(J,num_ambient_dims(mesh),D))
 end
