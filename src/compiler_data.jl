@@ -591,6 +591,12 @@ function table_point_expr(Q, mesh_expr, location::FaceSideLocation, q_expr)
     :($q_expr + $npoints * ($trace_expr - 1))
 end
 
+# Number of columns of the reference tables of a D-dimensional space for the rule Q (cell or trace tables).
+function num_table_columns(Q::AbstractQuadrature, D)
+    d = num_dims(GT.domain(Q))
+    d == D ? max_num_points(Q) : max_num_points(Q)*prod(num_reference_traces(GT.mesh(GT.domain(Q)), Val(d), Val(D)))
+end
+
 # The same for the reference table of the shape functions of V. A space whose reference shape
 # functions depend on the orientation of the cell has one block of columns per orientation.
 shape_table_point_expr(V, Q, mesh_expr, V_expr, location, q_expr) =

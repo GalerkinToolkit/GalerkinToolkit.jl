@@ -47,8 +47,10 @@ simplex geometry. Its shape functions use the covariant Piola map, and each cell
 of its vertices (see [`nedelec_cell_orientation`](@ref)). A `dirichlet_boundary` fixes the tangential trace: the DOFs
 of the edges and faces in the closure of the given boundary faces become Dirichlet DOFs.
 
-Shape functions support `value` and `ForwardDiff.jacobian` (from which the curl follows). Trace (boundary or
-skeleton) integration of Nédélec form arguments is not implemented and raises an error.
+Shape functions support `value` and `ForwardDiff.jacobian` (from which the curl follows). They can be
+integrated on cells and on faces of dimension `D-1` (boundaries and skeletons). On a face, `u(x)` is the full vector on
+one of the incident cells, not only its tangential part: the cell given by the `faces_around` of a boundary domain (by
+default the first one), or `u[1]` and `u[2]` on a skeleton.
 
 # Level
 
@@ -379,11 +381,12 @@ end
 shape_function_map(::NedelecMeshSpace) = CovariantPiolaMap()
 
 # The reference tables of the oriented shape functions ψᴾ have one block of columns per vertex
-# permutation P: [local_dof, column + ncolumns*(P-1)], with `column` the quadrature point.
-# Form arguments and discrete fields read them alike (shape_table_point_expr).
+# permutation P: [local_dof, column + ncolumns*(P-1)], with `column` the quadrature point, or
+# the point of a trace on boundaries and skeletons (see trace_tabulation). Form arguments
+# and discrete fields read them alike (shape_table_point_expr).
 function space_integration_data(f,V::NedelecMeshSpace,Q::AbstractQuadrature)
-    nedelec_check_integration_domain(V,Q)
-    table = cell_tabulation(f,V,Q) # [dof,column] in the reference frame
+    # [dof,column] in the reference frame, as for other spaces.
+    table = reference_tabulator(@invoke space_integration_data(f,V::AbstractSpace,Q::AbstractQuadrature))
     C = first(reference_spaces(V)).workspace.orientation_matrices # one cell type, as in cell_tabulation
     ndofs,ncolumns = size(table)
     oriented = similar(table,ndofs,ncolumns,size(C,3))
@@ -394,17 +397,9 @@ function space_integration_data(f,V::NedelecMeshSpace,Q::AbstractQuadrature)
 end
 
 function shape_table_point_expr(V::NedelecMeshSpace,Q,mesh_expr,V_expr,location,q_expr)
-    nedelec_check_integration_domain(V,Q)
     cell_expr = location_cell_expr(mesh_expr,num_dims(GT.domain(Q)),location)
     column_expr = table_point_expr(Q,mesh_expr,location,q_expr)
-    :($column_expr + $(max_num_points(Q)) * (cell_orientations(CellOrientationData($V_expr))[$cell_expr] - 1))
-end
-
-function nedelec_check_integration_domain(V,Q)
-    if num_dims(GT.domain(Q)) != num_dims(GT.domain(V))
-        throw(ArgumentError("Trace integration of Nédélec functions is not implemented"))
-    end
-    nothing
+    :($column_expr + $(num_table_columns(Q,num_dims(GT.domain(V)))) * (cell_orientations(CellOrientationData($V_expr))[$cell_expr] - 1))
 end
 
 # Index of the vertex permutation of each cell, [mesh_cell], in the prepared data of a kernel.

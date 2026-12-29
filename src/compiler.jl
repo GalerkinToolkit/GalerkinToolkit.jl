@@ -855,7 +855,7 @@ end
 function check_field_integration_domain(space_domain,integration_domain,the_field)
     D = num_dims(space_domain)
     d = num_dims(integration_domain)
-    if D < d
+    if max_num_faces_around(space_domain,integration_domain) == 0
         what = the_field === nothing ? "A discrete field" : "Field $the_field of a form argument"
         throw(ArgumentError("$what is defined on $D-dimensional faces and cannot be used in an integral over $d-dimensional faces (e.g. a Lagrange multiplier on the boundary in a volume integral)"))
     end
