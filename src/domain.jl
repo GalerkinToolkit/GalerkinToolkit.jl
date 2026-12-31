@@ -29,7 +29,7 @@ end
 # it is inactive on the domain, has no DOFs and receives no contributions. Integrands may
 # not use it (form_argument_quantity). The DOF lookups (dofs_expr,
 # element_csc_dof_arrays) and the sparsity counter (num_faces_around_accesor) follow
-# the same rule.
+# the same rule. Cell fields have traces on the (D-1)-faces of the cells only.
 function max_num_faces_around(interpolation_domain::AbstractDomain,integration_domain::AbstractDomain)
     D = num_dims(interpolation_domain)
     d = num_dims(integration_domain)
@@ -40,8 +40,10 @@ function max_num_faces_around(interpolation_domain::AbstractDomain,integration_d
         1
     elseif d+1==D && faces_around !== nothing
         1
-    else
+    elseif d+1==D
         2
+    else
+        throw(ArgumentError("Fields on $D-dimensional cells can be integrated on these cells and on their faces of dimension D-1 only, not on faces of dimension $d"))
     end
 end
 

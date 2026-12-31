@@ -252,7 +252,24 @@ function cell_tabulation(f, V::AbstractSpace, Q::AbstractQuadrature)
     tabulate_shape_functions(f, reference_spaces(V)[rid], point_to_x)
 end
 
-is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian
+"""
+    curl(u,x)
+
+Return the curl of the vector-valued function `u` at the point `x`: a vector in 3D, and the number `∂₁u₂-∂₂u₁` in 2D.
+
+In a form, `u` is a form argument or a field. The result is the curl of `ForwardDiff.jacobian(u,x)`, but for Nédélec
+spaces it is evaluated without the Jacobian, which is considerably faster.
+
+# Level
+
+Basic
+"""
+curl(u,x) = curl_of_jacobian(ForwardDiff.jacobian(u,x))
+
+curl_of_jacobian(J::StaticMatrix{2,2}) = J[2,1]-J[1,2]
+curl_of_jacobian(J::StaticMatrix{3,3}) = SVector(J[3,2]-J[2,3],J[1,3]-J[3,1],J[2,1]-J[1,2])
+
+is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian || f === curl
 
 # Table of `f` for a tensor-valued Lagrange space arranged as [component, node, point]
 # (C components; `point` as in space_integration_data). Same values as the [dof, point]
@@ -354,6 +371,15 @@ dof_signs(data::DOFSignData) = data.dof_signs
 Adapt.@adapt_structure DOFSignData
 
 dof_signs_expr(V_expr) = :(dof_signs(DOFSignData($V_expr)))
+
+# Map from the reference to the physical shape functions of a space.
+struct IdentityShapeMap end      # s(x) = ŝ(x̂), e.g. Lagrange spaces
+struct ContravariantPiolaMap end # s(x) = ±J/|det(J)| ŝ(x̂), Raviart-Thomas spaces (see dof_signs)
+struct CovariantPiolaMap end     # s(x) = J⁻ᵀ ŝ(x̂), Nédélec spaces (see nedelec.jl)
+
+shape_function_map(space::AbstractSpace) = IdentityShapeMap()
+shape_function_map(space::RaviartThomasMeshSpace) = ContravariantPiolaMap()
+is_piola_map(shape_map) = !(shape_map isa IdentityShapeMap)
 
 # DOFs of the cell of `space` at mesh face `face_expr`: the face itself for interior
 # integrals, the cell on side `face_around_expr` for boundary and skeleton integrals.
@@ -581,6 +607,17 @@ function table_point_expr(Q, mesh_expr, location::FaceSideLocation, q_expr)
     trace_expr = :(face_side_traces($(face_side_data_expr(mesh_expr, num_dims(GT.domain(Q)))))[$(location.side), $(location.face)])
     :($q_expr + $npoints * ($trace_expr - 1))
 end
+
+# Number of columns of the reference tables of a D-dimensional space for the rule Q (cell or trace tables).
+function num_table_columns(Q::AbstractQuadrature, D)
+    d = num_dims(GT.domain(Q))
+    d == D ? max_num_points(Q) : max_num_points(Q)*prod(num_reference_traces(GT.mesh(GT.domain(Q)), Val(d), Val(D)))
+end
+
+# The same for the reference table of the shape functions of V. A space whose reference shape
+# functions depend on the orientation of the cell has one block of columns per orientation.
+shape_table_point_expr(V, Q, mesh_expr, V_expr, location, q_expr) =
+    table_point_expr(Q, mesh_expr, location, q_expr)
 
 function coordinate_expr(Q, mesh_expr, Q_expr, f_expr, q_expr)
     d = num_dims(GT.domain(Q))
@@ -882,7 +919,7 @@ end
 # As in the tabulated overload, f_expr is a global mesh face ID, of the dimension of V.
 function shape_function_expr(V, mesh_expr, V_expr, f_expr, i_expr)
     rid_expr = :(face_reference_id($V_expr)[$f_expr])
-    shape_expr = :(shape_functions(reference_spaces($V_expr)[$rid_expr])[$i_expr])
+    shape_expr = reference_shape_function_expr(V, V_expr, rid_expr, f_expr, i_expr)
     is_reference_domain(GT.domain(V)) && return shape_expr
 
     d = num_dims(GT.domain(V))
@@ -892,12 +929,19 @@ function shape_function_expr(V, mesh_expr, V_expr, f_expr, i_expr)
     node_x_expr = :(node_coordinates($mesh_expr))
     nodes_expr = :(face_nodes($mesh_expr, $d)[$f_expr])
     xi0_expr = :(zero(first(node_coordinates($geometry_space_expr))))
-    if V isa RaviartThomasMeshSpace
+    shape_map = shape_function_map(V)
+    if shape_map isa ContravariantPiolaMap
         sign_expr = :($(dof_signs_expr(V_expr))[$i_expr, $f_expr])
         return :(piola_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr, $sign_expr))
+    elseif shape_map isa CovariantPiolaMap
+        return :(physical_covariant_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr))
     end
     :(physical_shape_function($shape_expr, $functions_expr, $node_x_expr, $nodes_expr, $xi0_expr))
 end
+
+# Reference shape function `i_expr` of V on the mesh face `f_expr`, of reference id `rid_expr`.
+reference_shape_function_expr(V, V_expr, rid_expr, f_expr, i_expr) =
+    :(shape_functions(reference_spaces($V_expr)[$rid_expr])[$i_expr])
 
 shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, f_expr, q_expr, i_expr) =
     shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, FaceLocation(f_expr), q_expr, i_expr)
@@ -909,15 +953,18 @@ shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr, f_expr, q_expr,
 # Face IDs are mesh face IDs, following the convention in jacobian_expr.
 function shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,
         location::IntegrationLocation, q_expr, i_expr)
-    point_expr = table_point_expr(Q, mesh_expr, location, q_expr)
+    point_expr = shape_table_point_expr(V, Q, mesh_expr, V_expr, location, q_expr)
     space_data_expr = :(space_integration_data($func, $V_expr, $Q_expr))
     # A tuple of indices for tables with several shape dimensions (TensorDofTable).
     i_exprs = i_expr isa Tuple ? i_expr : (i_expr,)
     v_expr = :(reference_tabulator($space_data_expr)[$(i_exprs...), $point_expr])
-    if V isa RaviartThomasMeshSpace && is_physical_domain(GT.domain(V))
-        cell_expr = location_cell_expr(mesh_expr, num_dims(GT.domain(Q)), location)
-        v_expr = :($(dof_signs_expr(V_expr))[$i_expr, $cell_expr] * $v_expr)
-        return piola_expr(func, v_expr, mesh, V, jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr))
+    shape_map = shape_function_map(V)
+    if is_piola_map(shape_map) && is_physical_domain(GT.domain(V))
+        if shape_map isa ContravariantPiolaMap
+            cell_expr = location_cell_expr(mesh_expr, num_dims(GT.domain(Q)), location)
+            v_expr = :($(dof_signs_expr(V_expr))[$i_expr, $cell_expr] * $v_expr)
+        end
+        return piola_expr(shape_map, func, v_expr, mesh, V, jacobian_expr(mesh, Q, mesh_expr, Q_expr, location, q_expr))
     end
     if is_reference_domain(GT.domain(V)) || func === value ||
             (func isa TensorDofTable && table_function(func) === value) ||
@@ -935,13 +982,27 @@ end
 
 # Contravariant Piola map of a tabulated value or reference Jacobian of a Raviart-Thomas
 # space (see dof_signs). J/|det(J)| does not depend on the DOF.
-function piola_expr(func, v_expr, mesh, V, J_expr)
+function piola_expr(::ContravariantPiolaMap, func, v_expr, mesh, V, J_expr)
     Di, D = num_ambient_dims(mesh), num_dims(GT.domain(V))
     Di == D || throw(ArgumentError("Raviart-Thomas spaces require cells of the ambient dimension"))
     map_expr = :($J_expr * inv($(change_of_measure_expr(J_expr, Di, D))))
     func === value && return :($map_expr * $v_expr)
     func === ForwardDiff.jacobian && return :($map_expr * $v_expr * $(inverse_jacobian_expr(J_expr, Di, D)))
     throw(ArgumentError("Raviart-Thomas spaces support the value and the Jacobian of shape functions"))
+end
+
+# Covariant Piola map of a tabulated value or reference Jacobian of a Nédélec space. The
+# mapped Jacobian is exact on affine cells, the only ones that these spaces accept.
+function piola_expr(::CovariantPiolaMap, func, v_expr, mesh, V, J_expr)
+    invJ_expr = inverse_jacobian_expr(J_expr, num_ambient_dims(mesh), num_dims(GT.domain(V)))
+    func === value && return :(transpose($invJ_expr) * $v_expr)
+    func === ForwardDiff.jacobian && return :(transpose($invJ_expr) * $v_expr * $invJ_expr)
+    # curl s = J/det(J) curl ŝ in 3D and curl ŝ/det(J) in 2D, with the sign of det(J).
+    if func === curl
+        r_expr = :(inv(det($J_expr)))
+        return num_dims(GT.domain(V)) == 3 ? :(($J_expr * $r_expr) * $v_expr) : :($r_expr * $v_expr)
+    end
+    throw(ArgumentError("Nédélec spaces support the value, the Jacobian (ForwardDiff.jacobian) and the curl (GT.curl) of shape functions"))
 end
 
 function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,

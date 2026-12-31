@@ -53,7 +53,7 @@ allocation and its workspace factory are unchanged.
 
 Forms can use discrete fields as coefficients, for example
 `a = (u,v) -> GT.∫(x -> uh(x)*u(x)*v(x), dΩ)`, when the field's space is a
-Lagrange or Raviart-Thomas space, on all or a part of the cells or on the integration faces (e.g. a
+Lagrange, Raviart-Thomas or Nédélec space, on all or a part of the cells or on the integration faces (e.g. a
 boundary multiplier), and the mesh has one type of cells and faces. The fields of a
 product space (`uh,ph = xh`) can be used in the same way, and so can the traces of
 fields on boundaries and skeletons. The coefficients are gathered once per element
@@ -126,8 +126,13 @@ Raviart-Thomas spaces are supported for shape functions and fields (values and J
 with the contravariant Piola map and the facet signs) if the cells have the dimension of
 the ambient space. Captured values can also be views of vectors.
 
-Form arguments support `v(x)`, `ForwardDiff.gradient(v,x)` and `ForwardDiff.jacobian(v,x)`
-in GPU kernels. User-defined operators on them, `GT.call((v,x) -> ..., v, x)`, and second
+Nédélec spaces on linear simplices are supported for shape functions and fields on cells,
+boundaries and skeletons (values, curls and Jacobians, with the covariant Piola map and one
+table per orientation of the cells). Write the curl as `GT.curl(v,x)`: the curl of
+`ForwardDiff.jacobian(v,x)` is the same, but much slower to evaluate.
+
+Form arguments support `v(x)`, `ForwardDiff.gradient(v,x)`, `ForwardDiff.jacobian(v,x)` and
+`GT.curl(v,x)` in GPU kernels. User-defined operators on them, `GT.call((v,x) -> ..., v, x)`, and second
 derivatives evaluate the shape functions themselves, which works on the CPU only.
 
 See `execution_tests.jl` for generated Poisson and mass-matrix checks. The suite

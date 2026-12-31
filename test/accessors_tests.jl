@@ -3,6 +3,8 @@ module AccessorsTests
 using Test
 import GalerkinToolkit as GT
 using ForwardDiff
+using LinearAlgebra
+using StaticArrays
 #using InteractiveUtils
 
 domain = (0,1,0,1)
@@ -354,5 +356,112 @@ diams = GT.face_diameter(Γ)
 
 diams = GT.face_diameter(Λ)
 @show diams
+
+# Physical points x = φ(ξ) of a cell of any mesh, from the reference points ξ.
+function physical_points(mesh,d,cell,reference_points)
+    face_phi = GT.physical_map_accessor(GT.value,mesh,Val(d))
+    map(face_phi(cell),reference_points)
+end
+
+warp(x) = x + 0.05*sinpi(x[1])*sinpi(x[2])*SVector(1.0,-0.5)
+
+@testset "Untabulated shape functions at physical points" begin
+    # Cells other than the unit cell, where physical and reference coordinates differ.
+    quads = GT.cartesian_mesh((0,2,0,2),(2,2))
+    s = GT.shape_function_accessor(GT.value,GT.lagrange_space(GT.interior(quads),1))
+    x = SVector(1.2,1.2) # ξ = (0.2,0.2) in the last cell
+    @test s(4)(1)(x) ≈ 0.64
+    @test sum(s(4)(i)(x) for i in 1:4) ≈ 1
+    simplices = GT.cartesian_mesh((0,2,1,3),(2,2);simplexify=true)
+    curved = GT.replace_node_coordinates(quads,map(x->2*warp(x/2),GT.node_coordinates(quads)))
+    hexes = GT.cartesian_mesh((0,2,1,2,-1,1),(2,2,2))
+    for (mesh,k) in ((curved,2),(simplices,1),(hexes,1))
+        D = GT.num_dims(mesh)
+        Ω = GT.interior(mesh)
+        dΩ = GT.measure(Ω,2)
+        V = GT.lagrange_space(Ω,k)
+        W = GT.lagrange_space(Ω,k;tensor_size=Val((D,)))
+        ξ = first(map(GT.coordinates,GT.reference_quadratures(dΩ)))
+        cells = (1,GT.num_faces(Ω))
+        for (space,f) in ((V,GT.value),(V,ForwardDiff.gradient),(W,ForwardDiff.jacobian))
+            untabulated = GT.shape_function_accessor(f,space)
+            tabulated = GT.shape_function_accessor(f,space,dΩ)
+            for cell in cells
+                x = physical_points(mesh,D,cell,ξ)
+                ndofs = length(GT.face_dofs(space)[cell])
+                @test all(untabulated(cell)(i)(x[q]) ≈ tabulated(cell)(q)(i) for i in 1:ndofs, q in eachindex(ξ))
+            end
+        end
+    end
+    # Second derivatives, untabulated at the points of a quadrature: x₁² + 3x₁x₂ is in the Q2 space.
+    Ω = GT.interior(quads)
+    dΩ = GT.measure(Ω,2)
+    V = GT.lagrange_space(Ω,2)
+    uh = GT.interpolate(GT.analytical_field(x->x[1]^2+3*x[1]*x[2],Ω),V)
+    hessian = GT.shape_function_accessor(ForwardDiff.hessian,V,dΩ)
+    for cell in 1:4
+        u = GT.free_values(uh)[GT.face_dofs(V)[cell]]
+        @test all(sum(u[i]*hessian(cell)(q)(i) for i in 1:9) ≈ [2 3; 3 0] for q in 1:4)
+    end
+    # A space on the boundary, with cells of lower dimension than the mesh coordinates.
+    Γ = GT.boundary(quads)
+    s = GT.shape_function_accessor(GT.value,GT.lagrange_space(Γ,1))
+    x = GT.node_coordinates(quads)
+    for face in GT.faces(Γ)
+        a,b = x[GT.face_nodes(quads,1)[face]]
+        @test [s(face)(i)(0.75*a+0.25*b) for i in 1:2] ≈ [0.75,0.25]
+    end
+end
+
+# Largest error of a field accessor over the points of all faces and the number of points. The faces of a
+# boundary know their cell (sides = 1); those of a skeleton are visited from both sides.
+function field_accessor_error(accessor,sides,exact,derivative,slope)
+    npoints,error = 0,0.0
+    for i in 1:GT.num_faces(accessor)
+        face = GT.at_face(accessor,i)
+        for side in 1:sides
+            cell = sides == 1 ? face : GT.at_face_around(face,side)
+            for q in 1:GT.num_points(cell)
+                point = GT.at_point(cell,q)
+                error = max(error,norm(GT.field(GT.value,point)-exact(GT.coordinate(point))),norm(GT.field(derivative,point)-slope))
+                npoints += 1
+            end
+        end
+    end
+    error,npoints
+end
+
+@testset "Field accessors on boundaries and skeletons" begin
+    mesh = GT.cartesian_mesh((0,2,1,3),(3,2))
+    D = GT.num_dims(mesh)
+    Ω,Γ,Λ = GT.interior(mesh),GT.boundary(mesh),GT.skeleton(mesh)
+    a = SVector(ntuple(i->Float64(i),D))
+    A = SMatrix{D,D}(ntuple(i->Float64(i^2),D*D))
+    u,w = x->a⋅x+1, x->A*x+a
+    # A scalar field with Dirichlet values on Γ, and a vector-valued field.
+    uh = GT.interpolate(GT.analytical_field(u,Ω),GT.lagrange_space(Ω,1;dirichlet_boundary=Γ))
+    wh = GT.interpolate(GT.analytical_field(w,Ω),GT.lagrange_space(Ω,1;tensor_size=Val((D,))))
+    for (field,exact,derivative,slope) in ((uh,u,ForwardDiff.gradient,a),(wh,w,ForwardDiff.jacobian,A)), (domain,sides) in ((Γ,1),(Λ,2))
+        measure = GT.measure(domain,2)
+        accessor = GT.field_accessor(field,measure;tabulate=(GT.value,derivative),compute=(GT.coordinate,))
+        error,npoints = field_accessor_error(accessor,sides,exact,derivative,slope)
+        @test error < 1e-12
+        @test npoints == sides*GT.num_faces(domain)*GT.max_num_points(measure)
+    end
+    # The integral over the boundary, with the iterators, functions instead of keywords, and Float32 values.
+    mesh = GT.cartesian_mesh((0,2,0,2),(2,2))
+    Ω,Γ = GT.interior(mesh),GT.boundary(mesh)
+    dΓ = GT.measure(Γ,2)
+    uh = GT.zero_field(Float32,GT.lagrange_space(Ω,1))
+    GT.interpolate!(GT.analytical_field(x->x[1]+2*x[2],Ω),uh)
+    uh_faces = GT.each_face(GT.tabulate(GT.value,GT.field_accessor(uh,dΓ)))
+    dΓ_faces = GT.each_face(GT.mesh_accessor(mesh,1,dΓ;tabulate=(ForwardDiff.gradient,)))
+    total = 0.0
+    for (uh_face,dΓ_face) in zip(uh_faces,dΓ_faces), (uh_point,dΓ_point) in zip(GT.each_point(uh_face),GT.each_point(dΓ_face))
+        @test eltype(GT.values(uh_point)) === Float32
+        total += GT.field(GT.value,uh_point)*GT.weight(dΓ_point)
+    end
+    @test total ≈ 24
+end
 
 end # module
