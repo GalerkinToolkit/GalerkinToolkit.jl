@@ -252,7 +252,24 @@ function cell_tabulation(f, V::AbstractSpace, Q::AbstractQuadrature)
     tabulate_shape_functions(f, reference_spaces(V)[rid], point_to_x)
 end
 
-is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian
+"""
+    curl(u,x)
+
+Return the curl of the vector-valued function `u` at the point `x`: a vector in 3D, and the number `∂₁u₂-∂₂u₁` in 2D.
+
+In a form, `u` is a form argument or a field. The result is the curl of `ForwardDiff.jacobian(u,x)`, but for Nédélec
+spaces it is evaluated without the Jacobian, which is considerably faster.
+
+# Level
+
+Basic
+"""
+curl(u,x) = curl_of_jacobian(ForwardDiff.jacobian(u,x))
+
+curl_of_jacobian(J::StaticMatrix{2,2}) = J[2,1]-J[1,2]
+curl_of_jacobian(J::StaticMatrix{3,3}) = SVector(J[3,2]-J[2,3],J[1,3]-J[3,1],J[2,1]-J[1,2])
+
+is_tabulated_function(f) = f === value || f === ForwardDiff.gradient || f === ForwardDiff.jacobian || f === curl
 
 # Table of `f` for a tensor-valued Lagrange space arranged as [component, node, point]
 # (C components; `point` as in space_integration_data). Same values as the [dof, point]
@@ -980,7 +997,12 @@ function piola_expr(::CovariantPiolaMap, func, v_expr, mesh, V, J_expr)
     invJ_expr = inverse_jacobian_expr(J_expr, num_ambient_dims(mesh), num_dims(GT.domain(V)))
     func === value && return :(transpose($invJ_expr) * $v_expr)
     func === ForwardDiff.jacobian && return :(transpose($invJ_expr) * $v_expr * $invJ_expr)
-    throw(ArgumentError("Nédélec spaces support the value and the Jacobian (ForwardDiff.jacobian) of shape functions"))
+    # curl s = J/det(J) curl ŝ in 3D and curl ŝ/det(J) in 2D, with the sign of det(J).
+    if func === curl
+        r_expr = :(inv(det($J_expr)))
+        return num_dims(GT.domain(V)) == 3 ? :(($J_expr * $r_expr) * $v_expr) : :($r_expr * $v_expr)
+    end
+    throw(ArgumentError("Nédélec spaces support the value, the Jacobian (ForwardDiff.jacobian) and the curl (GT.curl) of shape functions"))
 end
 
 function untabulated_shape_function_expr(func, mesh, V, Q, mesh_expr, V_expr, Q_expr,

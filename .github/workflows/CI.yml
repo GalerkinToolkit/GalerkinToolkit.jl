@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - gpu_dev
     tags: '*'
   pull_request:
 
@@ -15,6 +16,10 @@ concurrency:
 permissions:
   actions: write
   contents: read
+
+env:
+  # Portable x86_64 target so cached pkgimages stay valid across mixed GitHub runner CPUs.
+  JULIA_CPU_TARGET: "generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1)"
 
 jobs:
   test:

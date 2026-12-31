@@ -16,7 +16,8 @@
 # - Plain functions that only need another file: max_num_points and inv_map.
 # - The iterators for hand-written loops (each_face, each_point, ...) in the first part of the
 #   file. They are public and used in the documentation, so they need a replacement. They do
-#   not apply the Piola map and the signs of Raviart-Thomas spaces (see dof_signs).
+#   not apply the Piola map and the signs of Raviart-Thomas spaces (see dof_signs). For Nédélec
+#   spaces they do, with the methods at the end of this file.
 
 function each_face(a::NewAbstractAccessor)
     EachFace(a)
@@ -1221,7 +1222,7 @@ function setup_workspace(a::NewDiscreteFieldAccessor{AtSkeleton})
     n = max_num_reference_dofs(space)
     max_num_faces_around = 2 # TODO
     m = max_num_faces_around
-    T = eltype(free_values(space))
+    T = eltype(free_values(field))
     face_around_dof_value = [zeros(T,n) for _ in 1:m]
     workspace = face_around_dof_value
     replace_workspace(a,workspace)
@@ -1286,7 +1287,7 @@ function values(a::NewDiscreteFieldAccessor{AtSkeleton})
     (;space_accessor,field,workspace) = a
     free_dof_value = free_values(field)
     diri_dof_value = dirichlet_values(field)
-    face_around = GT.face_around(a)
+    face_around = a.space_accessor.mesh_accessor.space_accessor.location.face_around
     idof_value = workspace[face_around]
     dofs = GT.dofs(a)
     ndofs = length(dofs)
@@ -1305,7 +1306,7 @@ function values(a::NewDiscreteFieldAccessor{AtSkeleton})
 end
 
 function tabulate(f,a::NewDiscreteFieldAccessor)
-    space_accessor = tabulate(f,aspace_accessor)
+    space_accessor = tabulate(f,a.space_accessor)
     replace_space_accessor(a,space_accessor)
 end
 
@@ -2149,9 +2150,11 @@ function shape_function_accessor_physical(f,space::AbstractSpace)
         function dof_s_phys(dof)
             modif = dof_modif(dof)
             s_ref = dof_s_ref(dof)
+            # x is a physical point: map it back to the reference cell first.
             function s_phys(x)
-                v = s_ref(x)
-                J = Dphi(x)
+                q = invphi(x)
+                v = s_ref(q)
+                J = Dphi(q)
                 modif(v,invfunc(J))
             end
             x->f(s_phys,x)
@@ -2167,7 +2170,7 @@ function shape_function_accessor_physical(f,space::AbstractSpace,measure::Abstra
     end
     Dface_dof_x_s = shape_function_accessor_physical(f,space)
     face_point_x = coordinate_accessor(measure)
-    face_dface = faces(domain(measure))
+    face_to_dface = faces(domain(measure))
     function face_point_dof_s(face,face_around=nothing)
         point_x = face_point_x(face)
         Dface = face_to_dface[face]
@@ -2793,3 +2796,144 @@ function form_argument_accessor_term(f,space,measure,the_field, face,the_face_ar
 
 end
 
+# Nédélec spaces, for hand-written loops and sampling. Generated assembly code does not use
+# these methods, except for the types of the terms (see the top of this file). The notation is
+# that of nedelec.jl: ψᴾ are the oriented reference shape functions, Cᴾ their coefficients.
+
+# Per cell (mesh face ID), per local DOF: (dof_v,invJ) -> transform(Σⱼ Cᴾ[dof,j] dof_v(j), invJ),
+# where dof_v gives the reference-frame values of all DOFs at the current point.
+function nedelec_shape_function_accessor_modifier(space::NedelecMeshSpace,transform)
+    orientation = nedelec_cell_orientation(space)
+    Dface_to_ctype = face_reference_id(space)
+    ctype_to_C = map(fe->fe.workspace.orientation_matrices,reference_spaces(space))
+    C0 = first(ctype_to_C)
+    prototype = (dof_v,invJ) -> transform(C0[1,1,1]*dof_v(1),invJ)
+    function face_dof_modifier(face,face_around=nothing)
+        C = ctype_to_C[Dface_to_ctype[face]]
+        P = Int(orientation[face])
+        ndofs = size(C,1)
+        function dof_modifier(dof)
+            (dof_v,invJ) -> transform(sum(j -> C[dof,j,P]*dof_v(j),1:ndofs),invJ)
+        end
+    end
+    accessor(face_dof_modifier,prototype)
+end
+
+function shape_function_accessor_modifier(f::typeof(value),space::NedelecMeshSpace)
+    nedelec_shape_function_accessor_modifier(space,(v,invJ)->transpose(invJ)*v)
+end
+
+function shape_function_accessor_modifier(f::typeof(ForwardDiff.jacobian),space::NedelecMeshSpace)
+    nedelec_shape_function_accessor_modifier(space,(v,invJ)->transpose(invJ)*v*invJ)
+end
+
+function shape_function_accessor_modifier(f::typeof(ForwardDiff.gradient),space::NedelecMeshSpace)
+    throw(ArgumentError(
+        "Nédélec shape functions are vector-valued; use ForwardDiff.jacobian instead of ForwardDiff.gradient"))
+end
+
+# The generic tabulated accessor passes no Jacobian for `value` and maps each DOF on
+# its own; the Nédélec map needs the Jacobian and combines the DOFs of a cell.
+for T in (:value,:(ForwardDiff.jacobian))
+    for B in (false,true)
+        @eval function shape_function_accessor_physical(f::typeof($T),space::NedelecMeshSpace,
+                measure::AbstractQuadrature,disable_tabulation::Val{$B})
+            nedelec_shape_function_accessor_physical(f,space,measure)
+        end
+    end
+end
+
+function nedelec_shape_function_accessor_physical(f,space,measure)
+    face_point_dof_v = shape_function_accessor_reference(f,space,measure)
+    dface_to_modif = shape_function_accessor_modifier(f,space,GT.domain(measure))
+    D = num_dims(GT.domain(space))
+    face_point_Dphi = jacobian_accessor(measure,Val(D))
+    J0 = GT.prototype(face_point_Dphi)
+    v0 = GT.prototype(face_point_dof_v)
+    prototype = GT.prototype(dface_to_modif)(j->v0,inv(J0))
+    function face_point_dof_s(face,face_around=nothing)
+        point_dof_v = face_point_dof_v(face,face_around)
+        dof_modif = dface_to_modif(face,face_around)
+        point_Dphi = face_point_Dphi(face,face_around)
+        function point_dof_s(point,J=nothing)
+            J2 = J === nothing ? point_Dphi(point) : J
+            invJ = inv(J2)
+            dof_v = point_dof_v(point)
+            function dof_s(dof)
+                dof_modif(dof)(dof_v,invJ)
+            end
+        end
+    end
+    accessor(face_point_dof_s,prototype)
+end
+
+# Untabulated physical shape functions: x -> J⁻ᵀ ψᴾ(ξ) with ξ = φ⁻¹(x) (affine cells).
+function shape_function_accessor_physical(f,space::NedelecMeshSpace)
+    domain = GT.domain(space)
+    D = num_dims(domain)
+    mesh = GT.mesh(domain)
+    face_phi = physical_map_accessor(value,mesh,Val(D))
+    orientation = nedelec_cell_orientation(space)
+    Dface_to_ctype = face_reference_id(space)
+    ctype_to_reffe = reference_spaces(space)
+    x0 = zero(SVector{D,Float64})
+    s0 = first(shape_functions(first(ctype_to_reffe)))
+    prototype = q->f(x->s0(x),q)
+    function face_dof_s_phys(face,face_around=nothing)
+        phi = face_phi(face)
+        fe = ctype_to_reffe[Dface_to_ctype[face]]
+        P = Int(orientation[face])
+        function dof_s_phys(dof)
+            s_phys = affine_covariant_shape_function(nedelec_oriented_shape_function(fe,dof,P),phi,x0)
+            x->f(s_phys,x)
+        end
+    end
+    accessor(face_dof_s_phys,prototype)
+end
+
+# Space and field accessors (space_accessor, field_accessor). The generic loop maps
+# each DOF on its own (map_shape_function); here all DOFs of the cell are combined.
+function shape_functions(f,a::SpaceAccessor{AtInterior,<:NedelecMeshSpace})
+    (;space,mesh_accessor,reference_space_accessor) = a
+    dof_sref = GT.shape_functions(f,reference_space_accessor)
+    nedelec_map_shape_functions!(workspace(f,a),f,space,mesh_accessor,dof_sref)
+end
+
+function shape_functions(f,a::SpaceAccessor{AtSkeleton,<:NedelecMeshSpace})
+    (;space,mesh_accessor,reference_space_accessor) = a
+    face_around = mesh_accessor.space_accessor.location.face_around
+    dof_sref = GT.shape_functions(f,reference_space_accessor)
+    nedelec_map_shape_functions!(workspace(f,a)[face_around],f,space,mesh_accessor,dof_sref)
+end
+
+function nedelec_map_shape_functions!(dof_sphys,f,space,mesh_accessor,dof_sref)
+    cell = mesh_accessor.space_accessor.location.Dface
+    fe = reference_spaces(space)[face_reference_id(space)[cell]]
+    C = fe.workspace.orientation_matrices
+    P = Int(nedelec_cell_orientation(space)[cell])
+    J = coordinate(ForwardDiff.jacobian,mesh_accessor)
+    ndofs = length(dof_sref)
+    for dof in 1:ndofs
+        s = sum(j -> C[dof,j,P]*dof_sref[j],1:ndofs)
+        dof_sphys[dof] = nedelec_covariant_map(f,J,s)
+    end
+    view(dof_sphys,1:ndofs)
+end
+
+nedelec_covariant_map(::typeof(GT.value),J,s) = transpose(J)\s
+nedelec_covariant_map(::typeof(ForwardDiff.jacobian),J,s) = (transpose(J)\s)/J
+
+# The generic accessors call map_shape_function with dof = AnyIndex() only to size
+# their workspaces; a concrete DOF cannot be mapped on its own.
+for T in (:(GT.value),:(ForwardDiff.jacobian))
+    @eval function map_shape_function(f::typeof($T),space::NedelecMeshSpace,dof,mesh_accessor,sref)
+        dof isa AnyIndex || throw(ArgumentError(
+            "Nédélec shape functions of a cell are mapped together, not one DOF at a time"))
+        nedelec_covariant_map(f,coordinate(ForwardDiff.jacobian,mesh_accessor),sref)
+    end
+end
+
+function map_shape_function(f::typeof(ForwardDiff.gradient),space::NedelecMeshSpace,dof,mesh_accessor,sref)
+    throw(ArgumentError(
+        "Nédélec shape functions are vector-valued; use ForwardDiff.jacobian instead of ForwardDiff.gradient"))
+end

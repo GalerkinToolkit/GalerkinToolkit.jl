@@ -663,6 +663,41 @@ let
     @test GT.dirichlet_values(uh) ≈ [alone[l][i] for (i,l) in enumerate(locations)]
 end
 
+# GT.curl, discrete fields and mixed spaces in the generated code, on meshes whose cells have
+# different orientations: against matrices assembled with the curl of the Jacobian.
+for (D,k,h) in ((2,1,0.5),(3,0,0.5),(3,1,0.7))
+    gmsh = gmsh_simplex_mesh(D,h)
+    # A mirrored mesh: cells with a negative Jacobian determinant.
+    mirrored = GT.replace_node_coordinates(gmsh,[SVector(-x[1],Base.tail(Tuple(x))...) for x in GT.node_coordinates(gmsh)])
+    for mesh in (gmsh,mirrored)
+        Ω = GT.interior(mesh)
+        dΩ = GT.measure(Ω,2k+2)
+        V,Q = GT.nedelec_space(Ω,k),GT.lagrange_space(Ω,k+1)
+        W = GT.lagrange_space(Ω,1;tensor_size=Val((D,)))
+        @test length(unique(GT.nedelec_cell_orientation(V))) > 1
+        execution = GT.CPUThreadedExecution(workers=2)
+        K = GT.assemble_matrix((u,v)->GT.∫(x->GT.call(curl,ForwardDiff.jacobian(u,x))⋅GT.call(curl,ForwardDiff.jacobian(v,x)),dΩ),Float64,V,V)
+        M = GT.assemble_matrix((u,v)->GT.∫(x->u(x)⋅v(x),dΩ),Float64,V,V)
+        G = GT.assemble_matrix((p,v)->GT.∫(x->ForwardDiff.gradient(p,x)⋅v(x),dΩ),Float64,Q,V)
+        KW = GT.assemble_matrix((u,v)->GT.∫(x->GT.call(curl,ForwardDiff.jacobian(u,x))⋅GT.call(curl,ForwardDiff.jacobian(v,x)),dΩ),Float64,W,W)
+        for kw in ((;),(;execution))
+            @test GT.assemble_matrix((u,v)->GT.∫(x->GT.curl(u,x)⋅GT.curl(v,x),dΩ),Float64,V,V;kw...) ≈ K
+            # Other spaces use the Jacobian.
+            @test GT.assemble_matrix((u,v)->GT.∫(x->GT.curl(u,x)⋅GT.curl(v,x),dΩ),Float64,W,W;kw...) ≈ KW
+            uh,ph = GT.zero_field(Float64,V),GT.zero_field(Float64,Q)
+            GT.free_values(uh) .= sin.(1:GT.num_free_dofs(V))
+            GT.free_values(ph) .= cos.(1:GT.num_free_dofs(Q))
+            x,y = GT.free_values(uh),GT.free_values(ph)
+            @test GT.assemble_vector(v->GT.∫(x->GT.curl(uh,x)⋅GT.curl(v,x)+uh(x)⋅v(x),dΩ),Float64,V;kw...) ≈ K*x+M*x
+            @test GT.assemble_vector(v->GT.∫(x->ForwardDiff.gradient(ph,x)⋅v(x),dΩ),Float64,V;kw...) ≈ G*y
+            @test GT.assemble_scalar(GT.∫(x->GT.curl(uh,x)⋅GT.curl(uh,x),dΩ)) ≈ dot(x,K,x)
+            A = GT.assemble_matrix(((u,p),(v,q))->GT.∫(x->GT.curl(u,x)⋅GT.curl(v,x)+
+                ForwardDiff.gradient(p,x)⋅v(x)+u(x)⋅ForwardDiff.gradient(q,x),dΩ),Float64,V×Q,V×Q;kw...)
+            @test Matrix(A) ≈ [Matrix(K) Matrix(G); Matrix(G') zeros(length(y),length(y))]
+        end
+    end
+end
+
 # Traces on faces of dimension D-1. Fields of the space are reproduced exactly on
 # the boundary, and face matrices and vectors agree with integrals of the interpolant.
 for D in (2,3), k in (0,1,2)
@@ -803,6 +838,64 @@ let
     A = GT.assemble_matrix((u,v)->GT.∫(q->(u[2](q)-u[1](q))⋅(v[2](q)-v[1](q)),dΛ),Float64,V,V)
     x = GT.free_values(uh)
     @test x'*A*x ≈ normal rtol=1e-10
+end
+
+# Traces from cells of all orientations, on a gmsh mesh and its mirror image: identities that
+# hold for every function of the space, so they are checked on whole matrices. The nodes are
+# renumbered, because gmsh numbers them such that few orientations appear.
+function shuffled_mesh(mesh)
+    p = sortperm(sin.(100 .* (1:GT.num_nodes(mesh))))
+    face_nodes = map(faces->GT.PartitionedArrays.JaggedArray([Int32.(p[nodes]) for nodes in faces]),GT.face_nodes(mesh))
+    GT.mesh(;node_coordinates=GT.node_coordinates(mesh)[invperm(p)],face_nodes,face_reference_id=GT.face_reference_id(mesh),
+        reference_spaces=GT.reference_spaces(mesh),is_cell_complex=Val(true))
+end
+
+for (D,k,h) in ((2,1,0.4),(3,1,0.6))
+    shuffled = shuffled_mesh(gmsh_simplex_mesh(D,h))
+    mirrored = GT.replace_node_coordinates(shuffled,[SVector(-x[1],Base.tail(Tuple(x))...) for x in GT.node_coordinates(shuffled)])
+    for mesh in (shuffled,mirrored)
+        Ω = GT.interior(mesh)
+        dΩ,dΓ,dΛ = map(domain->GT.measure(domain,2k+2),(Ω,GT.boundary(mesh),GT.skeleton(mesh)))
+        n = GT.unit_normal(mesh,D-1)
+        V,Q = GT.nedelec_space(Ω,k),GT.lagrange_space(Ω,k+1)
+        @test length(unique(GT.nedelec_cell_orientation(V))) == factorial(D+1)
+        traces = GT.mesh_face_side_data(mesh,Val(D-1),Val(D)).traces
+        @test length(unique(traces)) > D+2 # several permutations of the faces
+        matrix(a,U=V,W=V) = GT.assemble_matrix(a,Float64,U,W)
+        # Integration by parts: ∫_Ω curl u⋅v - u⋅curl v = ∫_Γ (n×u)⋅v in 3D and
+        # ∫_Ω q curl u - u⋅(∂₂q,-∂₁q) = ∫_Γ q u⋅t, t = (-n₂,n₁), in 2D.
+        if D == 3
+            C = matrix((u,v)->GT.∫(x->GT.curl(u,x)⋅v(x),dΩ))
+            B = matrix((u,v)->GT.∫(x->(n(x)×u(x))⋅v(x),dΓ))
+            @test norm(C-C') > 1e-2
+            @test C-C' ≈ B
+        else
+            C = matrix((u,q)->GT.∫(x->GT.curl(u,x)*q(x)-(u(x)[1]*ForwardDiff.gradient(q,x)[2]-u(x)[2]*ForwardDiff.gradient(q,x)[1]),dΩ),V,Q)
+            B = matrix((u,q)->GT.∫(x->q(x)*(n(x)[1]*u(x)[2]-n(x)[2]*u(x)[1]),dΓ),V,Q)
+            @test norm(B) > 1e-2
+            @test C ≈ B
+        end
+        # The tangential components of both sides agree: only the normal ones jump.
+        S = matrix((u,v)->GT.∫(x->(u[2](x)-u[1](x))⋅(v[2](x)-v[1](x)),dΛ))
+        N = matrix((u,v)->GT.∫(x->(n[1](x)⋅(u[2](x)-u[1](x)))*(n[1](x)⋅(v[2](x)-v[1](x))),dΛ))
+        @test norm(S) > 1e-2
+        @test S ≈ N
+        # GT.curl on faces, and discrete fields as coefficients.
+        K = matrix((u,v)->GT.∫(x->GT.call(curl,ForwardDiff.jacobian(u,x))⋅GT.call(curl,ForwardDiff.jacobian(v,x)),dΓ))
+        @test matrix((u,v)->GT.∫(x->GT.curl(u,x)⋅GT.curl(v,x),dΓ)) ≈ K
+        uh = GT.zero_field(Float64,V)
+        GT.free_values(uh) .= sin.(1:GT.num_free_dofs(V))
+        y = GT.free_values(uh)
+        M = matrix((u,v)->GT.∫(x->u(x)⋅v(x),dΓ))
+        l = v->GT.∫(x->GT.curl(uh,x)⋅GT.curl(v,x)+uh(x)⋅v(x),dΓ)+
+            GT.∫(x->(uh[2](x)-uh[1](x))⋅(v[2](x)-v[1](x)),dΛ)
+        a = (u,v)->GT.∫(x->GT.curl(u,x)⋅GT.curl(v,x)+u(x)⋅v(x),dΓ)+
+            GT.∫(x->(u[2](x)-u[1](x))⋅(v[2](x)-v[1](x)),dΛ)
+        @test GT.assemble_vector(l,Float64,V) ≈ (K+M+S)*y
+        execution = GT.CPUThreadedExecution(workers=2)
+        @test GT.assemble_vector(l,Float64,V;execution) ≈ (K+M+S)*y
+        @test GT.assemble_matrix(a,Float64,V,V;execution) ≈ K+M+S
+    end
 end
 
 # Unsupported uses raise errors instead of silently using the Lagrange map.
