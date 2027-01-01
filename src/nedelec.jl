@@ -117,9 +117,9 @@ function tabulator(fe::NedelecFaceSpace)
 end
 
 # Exponent tuples of the monomials of total degree ≤ k (or == k) in D variables.
-function nedelec_exponents(D,k;homogeneous=false)
+function nedelec_exponents(::Val{D},k;homogeneous=false) where D
     k < 0 && return NTuple{D,Int}[]
-    all = [Tuple(i) for i in CartesianIndices(ntuple(_->0:k,D))][:]
+    all = [Tuple(i) for i in CartesianIndices(ntuple(_->0:k,Val(D)))][:]
     filter(e -> homogeneous ? sum(e) == k : sum(e) <= k, all)
 end
 
@@ -140,9 +140,9 @@ end
 # of products of Legendre polynomials in 2x_i - 1, done by a QR factorization of the
 # weighted values (R with a positive diagonal is the Cholesky factor of the Gram matrix,
 # without forming that matrix). The quadrature must integrate degree 2n exactly.
-function nedelec_orthonormal_values(dim,n,xs,ws)
-    exponents = sort(nedelec_exponents(dim,n),by=sum)
-    P = [prod(ntuple(i->nedelec_legendre(e[i],2x[i]-1),dim)) for x in xs, e in exponents]
+function nedelec_orthonormal_values(::Val{dim},n,xs,ws) where dim
+    exponents = sort(nedelec_exponents(Val(dim),n),by=sum)
+    P = [prod(ntuple(i->nedelec_legendre(e[i],2x[i]-1),Val(dim))) for x in xs, e in exponents]
     sqrtW = Diagonal(sqrt.(collect(ws) ./ sum(ws)))
     R = qr(sqrtW*P).R
     R = Diagonal(sign.(diag(R)))*R
@@ -153,27 +153,57 @@ function nedelec_unit_vector(::Val{D},d,m) where D
     SVector{D}(ntuple(i -> i == d ? m : zero(m),Val(D)))
 end
 
+# The vector m(y) e_d of P_k or, if rotated, its product with y in S_{k+1}: y × (m(y) e_d) in
+# 3D and m(y)(-y₂,y₁) in 2D (d is not used), with m the monomial of the given exponents and
+# y = x - center. All primal functions have this one type, which keeps the tabulation type-stable.
+struct NedelecPrimalFunction{D,T} <: Function
+    exponents::NTuple{D,Int}
+    direction::Int
+    rotated::Bool
+    center::SVector{D,T}
+end
+
+function (p::NedelecPrimalFunction{D})(x) where D
+    y = x-p.center
+    m = nedelec_monomial(p.exponents,y)
+    p.rotated ? nedelec_rotation(y,p.direction,m) : nedelec_unit_vector(Val(D),p.direction,m)
+end
+
+nedelec_rotation(y::StaticVector{2},d,m) = m*SVector(-y[2],y[1])
+nedelec_rotation(y::StaticVector{3},d,m) = cross(y,nedelec_unit_vector(Val(3),d,m))
+
+# The moment v ↦ Σ_q weights[q] direction⋅v(points[q]) on the reference simplex. The weights
+# fold the quadrature weight, the division by the measure of the entity's parameter domain
+# and the weight polynomial (see the top of this file).
+struct NedelecMoment{D} <: Function
+    points::Vector{SVector{D,Float64}}
+    weights::Vector{Float64}
+    direction::SVector{D,Float64}
+end
+
+(m::NedelecMoment)(v::F) where F = sum(q -> m.weights[q]*dot(m.direction,v(m.points[q])),eachindex(m.weights))
+
 # Written in y = x - c: P_k and S_{k+1}(y) span NED_k for any shift c, because
 # S_{k+1}(x - c) - S_{k+1}(x) ⊂ P_k.
-function nedelec_primal_basis(::Val{D},k,c) where D
-    polynomials = Function[]
-    for d in 1:D, e in nedelec_exponents(D,k)
-        push!(polynomials,x->nedelec_unit_vector(Val(D),d,nedelec_monomial(e,x-c)))
+function nedelec_primal_basis(::Val{D},k,c::SVector{D,T}) where {D,T}
+    polynomials = NedelecPrimalFunction{D,T}[]
+    for d in 1:D, e in nedelec_exponents(Val(D),k)
+        push!(polynomials,NedelecPrimalFunction(e,d,false,c))
     end
-    rotations = Function[]
+    rotations = NedelecPrimalFunction{D,T}[]
     if D == 2
         # S_{k+1} = {q(y)(-y₂,y₁) : q homogeneous of degree k}.
-        for e in nedelec_exponents(2,k;homogeneous=true)
-            push!(rotations,x->(y = x-c; nedelec_monomial(e,y)*SVector(-y[2],y[1])))
+        for e in nedelec_exponents(Val(D),k;homogeneous=true)
+            push!(rotations,NedelecPrimalFunction(e,1,true,c))
         end
     else
         # S_{k+1} is spanned by x × (m e_d), m homogeneous of degree k; keep a
         # linearly independent subset (integer coefficients over the monomials).
-        hom = nedelec_exponents(3,k+1;homogeneous=true)
+        hom = nedelec_exponents(Val(D),k+1;homogeneous=true)
         position = Dict((c,e)=>i for (i,(c,e)) in enumerate(Iterators.product(1:3,hom)))
         shift(e,j) = ntuple(i->e[i]+(i==j),3)
         selected = zeros(Float64,0,length(position))
-        for e in nedelec_exponents(3,k;homogeneous=true), d in 1:3
+        for e in nedelec_exponents(Val(D),k;homogeneous=true), d in 1:3
             coeffs = zeros(Float64,length(position))
             # x × (m e_d) = (x2 v3 - x3 v2, x3 v1 - x1 v3, x1 v2 - x2 v1) with v = m e_d.
             terms = d == 1 ? ((2,3,1),(3,2,-1)) : d == 2 ? ((1,3,-1),(3,1,1)) : ((1,2,1),(2,1,-1))
@@ -183,7 +213,7 @@ function nedelec_primal_basis(::Val{D},k,c) where D
             candidate = vcat(selected,coeffs')
             if rank(candidate) > size(selected,1)
                 selected = candidate
-                push!(rotations,x->(y = x-c; cross(y,nedelec_unit_vector(Val(3),d,nedelec_monomial(e,y)))))
+                push!(rotations,NedelecPrimalFunction(e,d,true,c))
             end
         end
     end
@@ -191,39 +221,36 @@ function nedelec_primal_basis(::Val{D},k,c) where D
     vcat(polynomials,rotations)
 end
 
-function nedelec_setup(domain,k)
-    D = num_dims(domain)
+nedelec_setup(domain,k) = nedelec_setup(domain,k,Val(num_dims(domain)))
+
+function nedelec_setup(domain,k,::Val{D}) where D
     cell_mesh = mesh(domain)
     node_x = node_coordinates(cell_mesh)
     @assert length(node_x) == D+1 # the reference simplex mesh has its vertices as nodes
     # Entities by dimension, each with its vertices in ascending order.
     entity_nodes = [map(nodes->sort(Int.(collect(nodes))),face_nodes(cell_mesh,d)) for d in 0:D]
-    dual_basis = Function[]
+    dual_basis = NedelecMoment{D}[]
     dof_entity = Tuple{Int,Int}[] # dof -> (dimension, entity)
-    # Each moment is Σ_q ω[q] f(x_q): ω folds the quadrature weight, the division by the
-    # entity's parametric measure and the weight polynomial (see the top of this file).
     # Edge moments.
     s,w = gausslegendre(k+3)
     ss = (s .+ 1) ./ 2
     edge_ω = [w[q]/2*sqrt(2j+1)*nedelec_legendre(j,s[q]) for q in eachindex(s), j in 0:k]
     for (edge,(a,b)) in enumerate(entity_nodes[2]), j in 0:k
         xa,t = node_x[a],node_x[b]-node_x[a]
-        ω = edge_ω[:,j+1]
-        push!(dual_basis,v -> sum(q -> ω[q]*dot(t,v(xa+ss[q]*t)),1:length(ss)))
+        push!(dual_basis,NedelecMoment{D}([xa+si*t for si in ss],edge_ω[:,j+1],t))
         push!(dof_entity,(1,edge))
     end
     # Face moments (3D).
     if D == 3 && k >= 1
         face_quadrature = quadrature(unit_simplex(Val(2)),2k+3)
         uw,wf = coordinates(face_quadrature),weights(face_quadrature)
-        qf = nedelec_orthonormal_values(2,k-1,uw,wf)
+        qf = nedelec_orthonormal_values(Val(2),k-1,uw,wf)
         face_ω = [wf[q]/sum(wf)*qf[q,r] for q in eachindex(wf), r in axes(qf,2)]
         for (face,(a,b,c)) in enumerate(entity_nodes[3]), r in axes(face_ω,2), i in 1:2
             xa = node_x[a]
             t1,t2 = node_x[b]-xa,node_x[c]-xa
             t = i == 1 ? t1 : t2
-            ω = face_ω[:,r]
-            push!(dual_basis,v -> sum(q -> ω[q]*dot(t,v(xa+uw[q][1]*t1+uw[q][2]*t2)),1:length(wf)))
+            push!(dual_basis,NedelecMoment{D}([xa+u[1]*t1+u[2]*t2 for u in uw],face_ω[:,r],t))
             push!(dof_entity,(2,face))
         end
     end
@@ -232,11 +259,10 @@ function nedelec_setup(domain,k)
     if interior_degree >= 0
         cell_quadrature = quadrature(domain,2k+3)
         xs,wc = coordinates(cell_quadrature),weights(cell_quadrature)
-        qc = nedelec_orthonormal_values(D,interior_degree,xs,wc)
+        qc = nedelec_orthonormal_values(Val(D),interior_degree,xs,wc)
         cell_ω = [wc[q]/sum(wc)*qc[q,r] for q in eachindex(wc), r in axes(qc,2)]
         for r in axes(cell_ω,2), d in 1:D
-            ω = cell_ω[:,r]
-            push!(dual_basis,v -> sum(q -> ω[q]*v(xs[q])[d],1:length(wc)))
+            push!(dual_basis,NedelecMoment{D}(xs,cell_ω[:,r],nedelec_unit_vector(Val(D),d,1.0)))
             push!(dof_entity,(D,1))
         end
     end
@@ -258,12 +284,12 @@ function nedelec_setup(domain,k)
     reference_topology = topology(domain)
     workspace = (;entity_nodes,entity_dofs,dof_entity,primal_basis,dual_basis,shape_functions,
         change_of_basis=B,reference_topology)
-    orientation = nedelec_orientation_matrices(D,node_x,workspace)
+    orientation = nedelec_orientation_matrices(Val(D),node_x,workspace)
     (;workspace...,orientation...)
 end
 
 # The matrices Cᴾ for every permutation P of the reference vertices (see the top of this file).
-function nedelec_orientation_matrices(D,node_x,ws)
+function nedelec_orientation_matrices(::Val{D},node_x,ws) where D
     (;entity_nodes,entity_dofs,dof_entity,dual_basis,primal_basis,change_of_basis) = ws
     ndofs = length(dual_basis)
     perms = [collect(p) for p in permutations(1:D+1)]
@@ -419,12 +445,16 @@ function space_integration_data(f,V::NedelecMeshSpace,Q::AbstractQuadrature)
     # [dof,column] in the reference frame, as for other spaces.
     table = reference_tabulator(@invoke space_integration_data(f,V::AbstractSpace,Q::AbstractQuadrature))
     C = first(reference_spaces(V)).workspace.orientation_matrices # one cell type, as in cell_tabulation
+    SpaceIntegrationData(f,nedelec_oriented_table(table,C))
+end
+
+function nedelec_oriented_table(table,C)
     ndofs,ncolumns = size(table)
     oriented = similar(table,ndofs,ncolumns,size(C,3))
     for P in axes(C,3), column in 1:ncolumns, dof in 1:ndofs
         oriented[dof,column,P] = sum(j -> C[dof,j,P]*table[j,column],1:ndofs)
     end
-    SpaceIntegrationData(f,reshape(oriented,ndofs,:))
+    reshape(oriented,ndofs,:)
 end
 
 function shape_table_point_expr(V::NedelecMeshSpace,Q,mesh_expr,V_expr,location,q_expr)
